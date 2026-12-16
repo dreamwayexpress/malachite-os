@@ -697,7 +697,7 @@ export function SettingsView({
             Malachite OS Appliance &amp; Linux Dataplane
           </h3>
           <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-mono text-emerald-300">
-            {system?.os_name ?? "Malachite OS 0.2.0 (malachiteos.com)"}
+            {system?.os_name ?? "Malachite OS v0.1.0-alpha (malachiteos.com)"}
           </span>
         </div>
 

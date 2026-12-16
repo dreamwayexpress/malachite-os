@@ -180,7 +180,7 @@ pub fn collect_system_status(ebpf_loaded: bool, sqlite_path: &str) -> SystemStat
     };
 
     SystemStatus {
-        os_name: "Malachite OS 1.3.1 (malachiteos.com)".to_string(),
+        os_name: format!("Malachite OS v{} (malachiteos.com)", env!("CARGO_PKG_VERSION")),
         kernel_release,
         active_slot,
         nics: discover_host_nics(),

@@ -99,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
         "Userspace Control Plane (eBPF object not attached)".to_string()
     };
 
-    info!("Starting Malachite OS v1.0.0 daemon ({})", dataplane_mode);
+    info!("Starting Malachite OS v{} daemon ({})", env!("CARGO_PKG_VERSION"), dataplane_mode);
     info!("State directory: {:?}", cli.state_dir);
 
     let state = Arc::new(RwLock::new(RuntimeState::new(

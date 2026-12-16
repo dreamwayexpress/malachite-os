@@ -9,7 +9,7 @@ set -euo pipefail
 #     2. A unique high-entropy first-boot admin password seed (consumed once at boot)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE="${1:-${REPO_ROOT}/dist/malachite-os-1.4.0-x86_64.raw}"
+IMAGE="${1:-${REPO_ROOT}/dist/malachite-os-0.1.0-alpha-x86_64.raw}"
 
 if [[ ! -f "${IMAGE}" ]]; then
     echo "Error: Image not found at ${IMAGE}"

@@ -45,4 +45,4 @@ make image
 ./os/scripts/flash-usb.sh
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/MODULES.md](docs/MODULES.md), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for architecture, module, and open-source attribution details.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/MODULES.md](docs/MODULES.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), and [SECURITY.md](SECURITY.md) for architecture, module, open-source attribution, and security policy details.

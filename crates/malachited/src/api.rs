@@ -622,7 +622,7 @@ async fn get_audit_log(State(ctx): State<AppContext>) -> Json<serde_json::Value>
 async fn export_config(State(ctx): State<AppContext>) -> Json<serde_json::Value> {
     let guard = ctx.state.read().await;
     Json(serde_json::json!({
-        "schema": "malachite-os/v0.4",
+        "schema": format!("malachite-os/v{}", env!("CARGO_PKG_VERSION")),
         "exported_at": chrono::Utc::now().to_rfc3339(),
         "revision": guard.config_store.current_revision(),
         "config": guard.config_store.current().redacted(),

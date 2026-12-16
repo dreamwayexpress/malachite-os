@@ -150,7 +150,8 @@ impl RuntimeState {
             "boot",
             &cfg.hostname,
             &format!(
-                "Malachite OS v1.3.1 started ({}, apply_kernel={}, rev=#{}, db={})",
+                "Malachite OS v{} started ({}, apply_kernel={}, rev=#{}, db={})",
+                env!("CARGO_PKG_VERSION"),
                 dataplane_mode,
                 apply_kernel,
                 config_store.current_revision(),

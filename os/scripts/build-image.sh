@@ -10,7 +10,7 @@ set -euo pipefail
 # first-boot admin password onto the target USB drive!
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="1.4.0"
+VERSION="0.1.0-alpha"
 OUT_DIR="${REPO_ROOT}/dist"
 STAGING_DIR="${REPO_ROOT}/build/stage-overlay"
 BUILDER_IMG="malachite-os-builder:trixie"

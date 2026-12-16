@@ -861,7 +861,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "malachite-ai"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "malachite-config",
  "malachite-ml",
@@ -874,14 +874,14 @@ dependencies = [
 
 [[package]]
 name = "malachite-common"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "malachite-config"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "chrono",
  "ipnet",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "malachite-dpi"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "hex",
  "serde",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "malachite-ml"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "chrono",
  "malachite-dpi",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "malachite-qos"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "chrono",
  "serde",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "malachited"
-version = "0.1.0"
+version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "axum",
