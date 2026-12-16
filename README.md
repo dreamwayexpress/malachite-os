@@ -10,7 +10,7 @@
 
 ---
 
-## Flagship Capabilities (v0.4)
+## Alpha Capabilities (v0.1.0-alpha)
 
 - **Immutable A/B Appliance OS (`os/mkosi/`)**: Minimal Debian built with `mkosi` into read-only `squashfs` + `dm-verity` A/B root partitions, automatic boot-health rollback (`malachite-ota` + `systemd-bless-boot`), and hardware-agnostic PCI multi-NIC role auto-discovery (`tune-nics.sh`) + XDP fallback (`xdpdrv -> xdpgeneric`).
 - **Line-Rate Dataplane (`crates/malachite-ebpf`, `malachited`)**: eBPF/XDP edge blocking, lateral RFC1918 quarantine, `nftables` kernel `flowtable` fast-path offload, and live 802.1Q VLAN-aware `AF_PACKET` wire capture (`--capture-iface` / `--auto-capture`).
