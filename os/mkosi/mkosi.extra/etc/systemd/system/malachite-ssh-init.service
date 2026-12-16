@@ -1,0 +1,13 @@
+[Unit]
+Description=Malachite OS Persistent SSH Host Keys & Authorized Keys Init
+DefaultDependencies=no
+After=local-fs.target var.mount
+Before=ssh.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/malachite/init-ssh.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Malachite OS Native eBPF/XDP Ingress Fast-Path
+After=systemd-networkd.service malachite-nic-tune.service sys-fs-bpf.mount
+Before=malachited.service
+ConditionPathExists=/usr/sbin/malachite-xdp-ctl
+ConditionPathExists=/usr/lib/malachite/malachite_xdp.o
+ConditionPathExists=/run/malachite-wan1-iface
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'IFACE=$(cat /run/malachite-wan1-iface); exec /usr/sbin/malachite-xdp-ctl attach "$IFACE" /usr/lib/malachite/malachite_xdp.o'
+ExecStop=/bin/sh -c 'IFACE=$(cat /run/malachite-wan1-iface 2>/dev/null || true); [ -n "$IFACE" ] && exec /usr/sbin/malachite-xdp-ctl detach "$IFACE" || true'
+
+[Install]
+WantedBy=multi-user.target

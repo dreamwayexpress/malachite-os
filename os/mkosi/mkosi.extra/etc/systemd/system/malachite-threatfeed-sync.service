@@ -1,0 +1,9 @@
+[Unit]
+Description=Malachite OS Daily In-RAM DNS Shield & XDP Threat-Intel Sync
+After=network-online.target unbound.service malachite-xdp.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=15
+ExecStart=/usr/local/bin/malachite-threatfeed-sync

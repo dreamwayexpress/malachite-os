@@ -1,0 +1,29 @@
+Malachite OS (MalachiteRouter)
+Copyright 2026 Malachite OS Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+This software distribution and bare-metal OS appliance incorporates and/or
+interacts with third-party open-source components whose original copyrights
+and licenses are retained by their respective authors. See
+THIRD_PARTY_LICENSES.md for complete attribution and license boundaries:
+- Linux Kernel & WireGuard & nftables & Suricata (GPL-2.0)
+- libbpf (Dual BSD-2-Clause / LGPL-2.1)
+- systemd & systemd-boot (LGPL-2.1-or-later)
+- Unbound DNS Resolver & Emerging Threats Open Rules (BSD-3-Clause)
+- ISC Kea DHCP Server (MPL-2.0)
+- FRRouting (GPL-2.0-or-later)
+- OpenSSH & Chrony (BSD / GPL-2.0)
+- llama.cpp (MIT)
+- Qwen2.5-3B Base Model Weights (Apache-2.0)
+- Rust & Frontend Ecosystems (MIT / Apache-2.0 / ISC)

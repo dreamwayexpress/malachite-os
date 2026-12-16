@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Malachite OS SSH Authorized Keys & Fingerprint Manager
+# Works on immutable dm-verity rootfs by storing runtime keys in /var/lib/malachite/ssh/authorized_keys.
+
+STATE_KEYS="/var/lib/malachite/ssh/authorized_keys"
+BAKED_KEYS="/etc/malachite/authorized_keys"
+HOST_PUB="/var/lib/malachite/ssh/ssh_host_ed25519_key.pub"
+
+mkdir -p /var/lib/malachite/ssh
+chmod 0700 /var/lib/malachite/ssh
+touch "${STATE_KEYS}"
+chmod 0600 "${STATE_KEYS}"
+
+echo "=== Malachite OS SSH Key-Only Access ==="
+echo "  SSH Service: $(systemctl is-active ssh.service 2>/dev/null || echo inactive)"
+if [[ -f "${HOST_PUB}" ]]; then
+    echo "  Host Ed25519 Fingerprint: $(ssh-keygen -lf "${HOST_PUB}" | awk '{print $2}')"
+fi
+echo "  Connect (OOB MGMT): ssh root@192.168.99.1"
+echo "  Connect (LAN):      ssh root@192.168.10.1"
+echo ""
+echo "  Baked-in image keys (${BAKED_KEYS}):"
+if [[ -s "${BAKED_KEYS}" ]]; then
+    nl -ba "${BAKED_KEYS}" | sed 's/^/    /'
+else
+    echo "    (none)"
+fi
+echo ""
+echo "  Persistent state keys (${STATE_KEYS}):"
+if [[ -s "${STATE_KEYS}" ]]; then
+    nl -ba "${STATE_KEYS}" | sed 's/^/    /'
+else
+    echo "    (none)"
+fi
+echo ""
+echo "  1) Add an SSH public key (paste line)"
+echo "  2) Import keys from GitHub username (requires WAN)"
+echo "  3) Return to console menu"
+echo ""
+read -rp "  Select [1-3]: " choice || exit 0
+case "${choice}" in
+    1)
+        read -rp "  Paste SSH public key (ssh-ed25519 ...): " pubkey
+        if [[ "${pubkey}" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-) ]]; then
+            echo "${pubkey}" >> "${STATE_KEYS}"
+            chmod 0600 "${STATE_KEYS}"
+            echo "  Added key to ${STATE_KEYS}."
+        else
+            echo "  Error: Invalid SSH public key prefix."
+        fi
+        ;;
+    2)
+        read -rp "  GitHub username: " ghuser
+        if [[ "${ghuser}" =~ ^[a-zA-Z0-9-]+$ ]]; then
+            tmp_keys="$(mktemp)"
+            if curl -fsSL "https://github.com/${ghuser}.keys" -o "${tmp_keys}" && [[ -s "${tmp_keys}" ]]; then
+                cat "${tmp_keys}" >> "${STATE_KEYS}"
+                chmod 0600 "${STATE_KEYS}"
+                echo "  Imported $(wc -l < "${tmp_keys}") key(s) from github.com/${ghuser}.keys."
+            else
+                echo "  Failed to fetch keys for ${ghuser} (check WAN connectivity)."
+            fi
+            rm -f "${tmp_keys}"
+        else
+            echo "  Invalid GitHub username."
+        fi
+        ;;
+    *)
+        ;;
+esac

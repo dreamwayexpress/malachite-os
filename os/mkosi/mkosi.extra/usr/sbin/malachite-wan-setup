@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Malachite OS Generic WAN & Interface Role Setup Wizard
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Error: must run as root."
+    exit 1
+fi
+
+ROLES_ENV="/var/lib/malachite/nic-roles.env"
+mkdir -p /var/lib/malachite
+
+echo "=== Malachite OS WAN & NIC Role Setup ==="
+echo ""
+echo "Detected wired interfaces:"
+for p in /sys/class/net/*; do
+    iface="$(basename "$p")"
+    [[ "$iface" == "lo" ]] && continue
+    [[ ! -L "$p/device/driver" ]] && continue
+    [[ -d "$p/wireless" ]] && continue
+    drv="$(basename "$(readlink -f "$p/device/driver")")"
+    state="$(cat "$p/operstate" 2>/dev/null || echo unknown)"
+    pci="$(basename "$(readlink -f "$p/device")")"
+    printf "  %-14s driver=%-10s state=%-7s pci=%s\n" "$iface" "$drv" "$state" "$pci"
+done
+echo ""
+
+CUR_WAN1="$(cat /run/malachite-wan1-iface 2>/dev/null || true)"
+read -rp "Primary WAN1 interface [${CUR_WAN1:-auto}]: " wan1_in
+WAN1_IFACE="${wan1_in:-${CUR_WAN1}}"
+
+echo ""
+echo "Select WAN1 ISP connection mode:"
+echo "  1) Standard Untagged DHCP (default for most cable/fiber modems)"
+echo "  2) 802.1Q Tagged VLAN DHCP (e.g. VLAN 201 or VLAN 35)"
+echo "  3) Auto Dual-Probe (VLAN 201 + Untagged DHCP)"
+read -rp "Choice [1-3]: " mode_choice
+
+WAN1_MODE="dhcp_untagged"
+WAN1_VLAN=""
+case "${mode_choice:-1}" in
+    2)
+        WAN1_MODE="dhcp_vlan"
+        read -rp "Enter 802.1Q VLAN ID [201]: " vid_in
+        WAN1_VLAN="${vid_in:-201}"
+        ;;
+    3)
+        WAN1_MODE="dhcp_auto_vlan201"
+        read -rp "Enter 802.1Q VLAN ID [201]: " vid_in
+        WAN1_VLAN="${vid_in:-201}"
+        ;;
+    *)
+        WAN1_MODE="dhcp_untagged"
+        WAN1_VLAN=""
+        ;;
+esac
+
+read -rp "Optional WAN2 failover interface (leave blank for none): " wan2_in
+read -rp "Optional dedicated OOB MGMT interface (192.168.99.1/24, blank for none): " mgmt_in
+read -rp "LAN bridge interfaces space-separated (blank = all remaining ports): " lan_in
+
+cat > "${ROLES_ENV}" <<EOF
+WAN1_IFACE="${WAN1_IFACE}"
+WAN2_IFACE="${wan2_in}"
+MGMT_IFACE="${mgmt_in}"
+LAN_IFACES="${lan_in}"
+WAN1_MODE="${WAN1_MODE}"
+WAN1_VLAN="${WAN1_VLAN}"
+EOF
+chmod 0644 "${ROLES_ENV}"
+
+echo "==> Applying NIC role configuration..."
+/usr/lib/malachite/tune-nics.sh
+echo "Done. Saved to ${ROLES_ENV}."

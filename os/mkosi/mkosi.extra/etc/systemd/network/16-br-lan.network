@@ -1,0 +1,17 @@
+# Malachite OS Main LAN Bridge (br-lan -> 192.168.1.1/24)
+# Custom static DHCP leases should be added via the Web UI (Multi-WAN & VLANs -> DHCP Static Reservations).
+[Match]
+Name=br-lan
+
+[Network]
+Address=192.168.1.1/24
+VLAN=br-lan.10
+DHCPServer=yes
+IPv4Forwarding=yes
+ConfigureWithoutCarrier=yes
+
+[DHCPServer]
+PoolOffset=50
+PoolSize=150
+EmitDNS=yes
+DNS=192.168.1.1 1.1.1.1

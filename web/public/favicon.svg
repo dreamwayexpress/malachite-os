@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="mlcBg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="48%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#065f46"/>
+    </linearGradient>
+    <linearGradient id="mlcFacetL" x1="12" y1="10" x2="32" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#047857" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="mlcFacetR" x1="52" y1="10" x2="32" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#022c22" stop-opacity="0.98"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer Obsidian Shield Container -->
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#020617" stroke="url(#mlcBg)" stroke-width="2.5"/>
+  <!-- Banded Faceted Malachite Crystal Hex-Shield -->
+  <polygon points="32,8 52,20 48,44 32,56 16,44 12,20" fill="url(#mlcBg)"/>
+  <polygon points="32,8 12,20 16,44 32,33" fill="url(#mlcFacetL)"/>
+  <polygon points="32,8 52,20 48,44 32,33" fill="url(#mlcFacetR)"/>
+  <!-- Inner Crystal Core / Packet Node -->
+  <polygon points="32,17 42,24 39,38 32,44 25,38 22,24" fill="#022c22" fill-opacity="0.72" stroke="#6ee7b7" stroke-width="1.4"/>
+  <path d="M25 32 L32 23 L39 32 L32 38 Z" fill="#34d399"/>
+  <circle cx="32" cy="31" r="2.6" fill="#ecfdf5"/>
+</svg>

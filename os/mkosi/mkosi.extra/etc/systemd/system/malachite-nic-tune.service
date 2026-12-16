@@ -1,0 +1,14 @@
+[Unit]
+Description=Malachite OS NIC Ring-Buffer Tuning & 4-Port i350 Mapper
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-settle.service
+Before=systemd-networkd.service network-pre.target network-online.target malachited.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/malachite/tune-nics.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=network-pre.target multi-user.target

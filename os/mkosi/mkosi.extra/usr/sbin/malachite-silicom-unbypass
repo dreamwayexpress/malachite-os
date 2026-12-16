@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Malachite OS Native Userspace Silicom Bypass Controller (Zero Kernel Modules).
+
+Directly speaks the Silicom PIC microcontroller SDP bit-bang protocol over
+Intel i350 / 82580 PCI BAR0 MMIO (PEG80_IF_SERIES / bp_i80, e.g. PE2G4BPI35LA-SD)
+to verify the 0xCD PIC signature and permanently switch bypass relays into
+Standard NIC / Normal mode (surviving reboots and power loss in PIC EEPROM).
+
+Usage:
+  malachite-silicom-unbypass           # Probe all Silicom i350 ports & unlock to Standard NIC mode
+  malachite-silicom-unbypass --status  # Read-only probe of PIC signature, firmware & bypass status
+"""
+
+import glob
+import mmap
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+# Intel i350 / 82580 MMIO registers (BAR0 resource0)
+REG_CTRL = 0x00000
+REG_STATUS = 0x00008
+REG_CTRL_EXT = 0x00018
+
+# Silicom bp_i80 (PEG80_IF_SERIES: PE2G4BPi35, PE2G4BPi35L, PE2G2BPi35, etc.) pin masks
+MDIO_DIR = 0x00400000   # CTRL: SDP0_DIR (bit 22)
+MDIO_DATA = 0x00040000  # CTRL: SDP0_DATA (bit 18)
+MCLK_DIR = 0x00000400   # CTRL_EXT: SDP6_DIR (bit 10)
+MCLK_DATA = 0x00000040  # CTRL_EXT: SDP6_DATA (bit 6)
+
+# Silicom PIC bit-bang protocol constants (bypass.h)
+SYNC_CMD_VAL, SYNC_CMD_LEN = 0x2, 2
+WR_CMD_VAL, WR_CMD_LEN = 0x2, 2
+RD_CMD_VAL, RD_CMD_LEN = 0x1, 2
+ADDR_CMD_LEN = 4
+DATA_LEN = 8
+
+PIC_SIGN_REG = 0x7
+PIC_SIGN_VALUE = 0xCD
+STATUS_REG = 0x0
+VER_REG = 0x1
+PRODUCT_CAP_REG = 0x5
+CMND_REG = 10
+STATUS_DISC_REG = 13
+
+# PIC Commands
+CMD_CMND_OFF = 0x02
+CMD_CMND_ON = 0x04
+CMD_WDT_OFF = 0x06
+CMD_BYPASS_OFF = 0x08
+CMD_DIS_BYPASS_CAP = 0x22
+CMD_NORMAL_STATE_PWRON = 0x28
+CMD_NORMAL_STATE_PWROFF = 0x29
+CMD_STD_NIC_ON = 0x84
+CMD_DISC_OFF = 0x8A
+
+# Status register bits
+WDT_EN_MASK = 0x01
+CMND_EN_MASK = 0x02
+DIS_BYPASS_CAP_MASK = 0x04
+DFLT_PWRON_MASK = 0x08
+BYPASS_OFF_MASK = 0x10
+BYPASS_FLAG_MASK = 0x20
+DFLT_PWROFF_MASK = 0x80
+STD_NIC_ON_MASK = 0x02  # in STATUS_DISC_REG (13)
+
+PULSE_SEC = 0.00012   # 120 us (>= 100 us PULSE_TIME)
+CMND_SEC = 0.00025    # 250 us (>= 200 us CMND_INTERVAL)
+
+
+class I350BypassPort:
+    def __init__(self, pci_path: Path):
+        self.pci_path = pci_path
+        self.slot = pci_path.name
+        self.driver_path: Path | None = None
+        self.fd: int | None = None
+        self.mm: mmap.mmap | None = None
+
+        # Temporarily unbind kernel driver (e.g. igb) so CONFIG_IO_STRICT_DEVMEM allows BAR0 mmap
+        # and there is zero race on CTRL/CTRL_EXT registers during SDP bit-banging.
+        drv_link = pci_path / "driver"
+        if drv_link.is_symlink():
+            self.driver_path = drv_link.resolve()
+            (self.driver_path / "unbind").write_text(self.slot)
+
+        # Ensure PCI memory decoding is enabled after unbind
+        enable_file = pci_path / "enable"
+        if enable_file.exists():
+            try:
+                enable_file.write_text("1")
+            except OSError:
+                pass
+
+        self.fd = os.open(str(pci_path / "resource0"), os.O_RDWR | os.O_SYNC)
+        bar_size = os.fstat(self.fd).st_size or 4096
+        self.mm = mmap.mmap(self.fd, bar_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+
+    def close(self):
+        if self.mm is not None:
+            self.mm.close()
+            self.mm = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        if self.driver_path is not None:
+            try:
+                (self.driver_path / "bind").write_text(self.slot)
+            except OSError as e:
+                print(f"      WARNING: failed to rebind {self.slot}: {e}", file=sys.stderr)
+            self.driver_path = None
+
+    def _rd32(self, offset: int) -> int:
+        return struct.unpack_from("<I", self.mm, offset)[0]
+
+    def _wr32(self, offset: int, val: int) -> None:
+        struct.pack_into("<I", self.mm, offset, val & 0xFFFFFFFF)
+        # Flush posted PCIe write by reading STATUS
+        _ = struct.unpack_from("<I", self.mm, REG_STATUS)[0]
+
+    def _set_lines(self, ctrl_base: int, ext_base: int, mdio_out: bool, mdio_hi: bool, mclk_hi: bool) -> None:
+        c = ctrl_base
+        if mdio_out:
+            c |= MDIO_DIR
+            c = (c | MDIO_DATA) if mdio_hi else (c & ~MDIO_DATA)
+        else:
+            c &= ~MDIO_DIR
+            if not mdio_hi:
+                c &= ~MDIO_DATA
+        e = (ext_base | MCLK_DIR | MCLK_DATA) if mclk_hi else ((ext_base | MCLK_DIR) & ~MCLK_DATA)
+        self._wr32(REG_CTRL, c)
+        self._wr32(REG_CTRL_EXT, e)
+
+    def _write_pulse(self, ctrl_base: int, ext_base: int, value: int, bits: int) -> None:
+        for i in range(bits - 1, -1, -1):
+            bit = bool((value >> i) & 1)
+            # Clock high with data bit
+            self._set_lines(ctrl_base, ext_base, True, bit, True)
+            time.sleep(PULSE_SEC)
+            # Clock low with data bit
+            self._set_lines(ctrl_base, ext_base, True, bit, False)
+            time.sleep(PULSE_SEC)
+
+    def _read_pulse(self, ctrl_base: int, ext_base: int, bits: int) -> int:
+        val = 0
+        for i in range(bits - 1, -1, -1):
+            # MDIO input, MCLK low
+            self._set_lines(ctrl_base, ext_base, False, True, False)
+            time.sleep(PULSE_SEC)
+            # MDIO input, MCLK high
+            self._set_lines(ctrl_base, ext_base, False, True, True)
+            sample = self._rd32(REG_CTRL)
+            time.sleep(PULSE_SEC)
+            if sample & MDIO_DATA:
+                val |= 1 << i
+        return val
+
+    def read_reg(self, addr: int) -> int:
+        ctrl_base = self._rd32(REG_CTRL)
+        ext_base = self._rd32(REG_CTRL_EXT)
+        # Idle: MDIO out 0, MCLK out 0
+        self._set_lines(ctrl_base, ext_base, True, False, False)
+        time.sleep(CMND_SEC)
+
+        self._write_pulse(ctrl_base, ext_base, SYNC_CMD_VAL, SYNC_CMD_LEN)
+        self._write_pulse(ctrl_base, ext_base, RD_CMD_VAL, RD_CMD_LEN)
+        self._write_pulse(ctrl_base, ext_base, addr, ADDR_CMD_LEN)
+
+        # Turnaround cycle: release MDIO, pulse MCLK high
+        self._set_lines(ctrl_base, ext_base, False, False, True)
+        time.sleep(PULSE_SEC)
+
+        val = self._read_pulse(ctrl_base, ext_base, DATA_LEN)
+
+        # Return to idle: MDIO out 0, MCLK out 0
+        self._set_lines(ctrl_base, ext_base, True, False, False)
+        time.sleep(CMND_SEC)
+        return val
+
+    def write_reg(self, addr: int, value: int) -> None:
+        ctrl_base = self._rd32(REG_CTRL)
+        ext_base = self._rd32(REG_CTRL_EXT)
+        self._set_lines(ctrl_base, ext_base, True, False, False)
+        time.sleep(CMND_SEC)
+
+        self._write_pulse(ctrl_base, ext_base, SYNC_CMD_VAL, SYNC_CMD_LEN)
+        self._write_pulse(ctrl_base, ext_base, WR_CMD_VAL, WR_CMD_LEN)
+        self._write_pulse(ctrl_base, ext_base, addr, ADDR_CMD_LEN)
+        self._write_pulse(ctrl_base, ext_base, value, DATA_LEN)
+
+        self._set_lines(ctrl_base, ext_base, True, False, False)
+        time.sleep(CMND_SEC)
+
+    def send_cmd(self, cmd: int, delay_ms: int = 20) -> None:
+        self.write_reg(CMND_REG, cmd)
+        time.sleep(delay_ms / 1000.0)
+
+
+def read_hex(path: Path) -> int:
+    try:
+        return int(path.read_text().strip(), 16)
+    except Exception:
+        return 0
+
+
+def format_status(status: int, disc_status: int) -> str:
+    bypass_active = not bool(status & BYPASS_OFF_MASK)
+    std_nic = bool(disc_status & STD_NIC_ON_MASK)
+    dis_cap = bool(status & DIS_BYPASS_CAP_MASK)
+    pwron_norm = bool(status & DFLT_PWRON_MASK)
+    pwroff_norm = bool(status & DFLT_PWROFF_MASK)
+    return (
+        f"raw=0x{status:02x} disc=0x{disc_status:02x} "
+        f"[bypass={'ON (BRIDGED!)' if bypass_active else 'OFF (NORMAL)'}, "
+        f"std_nic={'ON' if std_nic else 'OFF'}, "
+        f"pwron_normal={pwron_norm}, pwroff_normal={pwroff_norm}, dis_bp_cap={dis_cap}]"
+    )
+
+
+def find_silicom_i350_ports(force_all: bool = False) -> list[tuple[Path, str, int, int]]:
+    found = []
+    for p_str in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        p = Path(p_str)
+        vendor = read_hex(p / "vendor")
+        device = read_hex(p / "device")
+        sub_vendor = read_hex(p / "subsystem_vendor")
+        sub_device = read_hex(p / "subsystem_device")
+        # Intel i350 (0x1521) or 82580 (0x150e/0x1510) with Silicom/OEM bypass subsystem vendor
+        if vendor == 0x8086 and device in (0x1521, 0x150E, 0x1510):
+            if force_all or sub_vendor in (0x1374, 0x1B2E, 0x1304):
+                net_dir = p / "net"
+                iface = next((x.name for x in net_dir.iterdir()), "unknown") if net_dir.exists() else "unknown"
+                found.append((p, iface, sub_vendor, sub_device))
+    return found
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("Error: must run as root to access PCI BAR0 resource0.", file=sys.stderr)
+        return 1
+
+    status_only = "--status" in sys.argv
+    force_all = "--force-all-i350" in sys.argv
+    ports = find_silicom_i350_ports(force_all=force_all)
+    if not ports:
+        print("[malachite-silicom-unbypass] No Silicom Intel i350/82580 bypass NICs found.")
+        return 0
+
+    print(f"[malachite-silicom-unbypass] Found {len(ports)} Silicom bypass PCI function(s):")
+    unlocked = 0
+
+    for pci_path, iface, sv, sd in ports:
+        port = I350BypassPort(pci_path)
+        try:
+            sig = port.read_reg(PIC_SIGN_REG)
+            if sig != PIC_SIGN_VALUE:
+                print(f"  • {pci_path.name} ({iface}) sv=0x{sv:04x} sd=0x{sd:04x}: slave port (sig=0x{sig:02x})")
+                continue
+
+            ver = port.read_reg(VER_REG)
+            ext_ver = ver & 0x0F
+            st_before = port.read_reg(STATUS_REG)
+            disc_before = port.read_reg(STATUS_DISC_REG)
+            print(
+                f"  • {pci_path.name} ({iface}) sv=0x{sv:04x} sd=0x{sd:04x} MASTER PIC "
+                f"(sig=0x{sig:02x}, fw=0x{ver:02x}):"
+            )
+            print(f"      BEFORE: {format_status(st_before, disc_before)}")
+
+            if status_only:
+                continue
+
+            # Unlock PIC command mode and switch relays to persistent Standard NIC (Normal) mode
+            port.send_cmd(CMD_CMND_ON, delay_ms=10)
+            port.send_cmd(CMD_WDT_OFF, delay_ms=15)
+            port.send_cmd(CMD_BYPASS_OFF, delay_ms=25)
+            port.send_cmd(CMD_DISC_OFF, delay_ms=20)
+            port.send_cmd(CMD_NORMAL_STATE_PWRON, delay_ms=30)
+            port.send_cmd(CMD_NORMAL_STATE_PWROFF, delay_ms=30)
+            if ext_ver >= 0x08:
+                port.send_cmd(CMD_STD_NIC_ON, delay_ms=45)
+            else:
+                port.send_cmd(CMD_DIS_BYPASS_CAP, delay_ms=45)
+            port.send_cmd(CMD_CMND_OFF, delay_ms=15)
+
+            st_after = port.read_reg(STATUS_REG)
+            disc_after = port.read_reg(STATUS_DISC_REG)
+            print(f"      AFTER:  {format_status(st_after, disc_after)}")
+            unlocked += 1
+        finally:
+            port.close()
+
+    if not status_only:
+        print(f"[malachite-silicom-unbypass] Done — unlocked {unlocked} bypass pair master(s) into Standard NIC mode.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+# Malachite OS Isolated IoT Network (192.168.10.1/24 — zero-trust IoT cage)
+[Match]
+Name=br-lan.10
+
+[Network]
+Address=192.168.10.1/24
+DHCPServer=yes
+IPv4Forwarding=yes
+ConfigureWithoutCarrier=yes
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=100
+EmitDNS=yes
+DNS=192.168.10.1

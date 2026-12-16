@@ -1,0 +1,16 @@
+# Malachite OS Optional Out-of-Band Management Interface (mgmt0)
+# Bound automatically when assigned via /var/lib/malachite/nic-roles.env or malachite-wan-setup.
+[Match]
+Name=mgmt0
+
+[Network]
+Address=192.168.99.1/24
+DHCPServer=yes
+IPv4Forwarding=yes
+ConfigureWithoutCarrier=yes
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=40
+EmitDNS=yes
+DNS=192.168.99.1

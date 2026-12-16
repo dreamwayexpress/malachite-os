@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Malachite OS Optional Local AI Setup Helper
+# Checks system RAM & CPU AVX2 capability before downloading a GGUF model.
+
+MODEL_DIR="/var/lib/malachite/models"
+DEFAULT_URL="${MALACHITE_LLM_GGUF_URL:-https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf}"
+TARGET_MODEL="${MODEL_DIR}/malachite-netsec-3b.gguf"
+
+ram_mb="$(awk '/MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+has_avx2="no"
+grep -qw avx2 /proc/cpuinfo 2>/dev/null && has_avx2="yes"
+
+echo "=== Malachite OS Local AI Capability Check ==="
+echo "  System RAM: ${ram_mb} MiB"
+echo "  CPU AVX2:   ${has_avx2}"
+echo ""
+
+if [[ "${ram_mb}" -lt 7500 ]]; then
+    echo "Warning: Less than 8 GiB RAM detected; built-in deterministic analyst is recommended."
+fi
+if [[ "${has_avx2}" != "yes" ]]; then
+    echo "Warning: CPU lacks AVX2; local CPU inference will be slow."
+fi
+
+if [[ ! -x /usr/local/bin/llama-server ]]; then
+    echo "Note: /usr/local/bin/llama-server binary not installed. Point Settings & AI to an external Ollama/llama.cpp host, or install llama-server."
+    exit 0
+fi
+
+read -rp "Download GGUF model to ${TARGET_MODEL}? [y/N]: " ans
+if [[ "${ans:-n}" =~ ^[Yy]$ ]]; then
+    mkdir -p "${MODEL_DIR}"
+    curl -fL --progress-bar "${DEFAULT_URL}" -o "${TARGET_MODEL}.tmp"
+    mv -f "${TARGET_MODEL}.tmp" "${TARGET_MODEL}"
+    systemctl restart malachite-llm || true
+    echo "Downloaded ${TARGET_MODEL} and started malachite-llm."
+fi

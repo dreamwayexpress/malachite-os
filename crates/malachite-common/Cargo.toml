@@ -1,0 +1,12 @@
+[package]
+name = "malachite-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+user = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }

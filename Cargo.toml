@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/malachite-common",
+    "crates/malachite-dpi",
+    "crates/malachite-ml",
+    "crates/malachite-config",
+    "crates/malachite-ai",
+    "crates/malachite-qos",
+    "crates/malachited",
+]
+exclude = [
+    "crates/malachite-ebpf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+thiserror = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+ipnet = { version = "2.10", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }

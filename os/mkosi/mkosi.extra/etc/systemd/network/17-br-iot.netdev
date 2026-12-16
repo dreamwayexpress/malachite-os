@@ -1,0 +1,7 @@
+# Malachite OS Isolated IoT VLAN (VLAN 10 on br-lan -> 192.168.10.1/24)
+[NetDev]
+Name=br-lan.10
+Kind=vlan
+
+[VLAN]
+Id=10

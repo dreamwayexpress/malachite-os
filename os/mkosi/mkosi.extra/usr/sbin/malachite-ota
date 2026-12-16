@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Malachite OS A/B dm-verity OTA & Slot Manager
+# Supports atomic upgrades onto the inactive root/verity slot with systemd-boot
+# +3 boot counting and automatic rollback via systemd-bless-boot.
+
+require_root() {
+    if [[ "${EUID}" -ne 0 ]]; then
+        echo "Error: must run as root." >&2
+        exit 1
+    fi
+}
+
+detect_slots() {
+    local cmdline
+    cmdline="$(cat /proc/cmdline 2>/dev/null || true)"
+    if [[ "${cmdline}" == *"malachite-root-b"* || "${cmdline}" == *"malachite.slot=b"* ]]; then
+        ACTIVE_SLOT="b"
+        TARGET_SLOT="a"
+    else
+        ACTIVE_SLOT="a"
+        TARGET_SLOT="b"
+    fi
+}
+
+part_by_label() {
+    local label="$1"
+    if [[ -b "/dev/disk/by-partlabel/${label}" ]]; then
+        readlink -f "/dev/disk/by-partlabel/${label}"
+    else
+        lsblk -rnpo NAME,PARTLABEL | awk -v l="${label}" '$2 == l { print $1; exit }'
+    fi
+}
+
+cmd_status() {
+    detect_slots
+    local root_dev root_a root_b ver_a ver_b bless="unknown"
+    root_dev="$(findmnt -n -o SOURCE / 2>/dev/null || echo 'unknown')"
+    root_a="$(part_by_label malachite-root-a || true)"
+    root_b="$(part_by_label malachite-root-b || true)"
+    ver_a="$(part_by_label malachite-verity-a || true)"
+    ver_b="$(part_by_label malachite-verity-b || true)"
+    if command -v /usr/lib/systemd/systemd-bless-boot >/dev/null 2>&1; then
+        bless="$(/usr/lib/systemd/systemd-bless-boot status 2>/dev/null || echo 'indeterminate')"
+    fi
+
+    echo "=== Malachite OS A/B System Slots ==="
+    echo "Active Slot:    ${ACTIVE_SLOT^^}"
+    echo "Standby Slot:   ${TARGET_SLOT^^}"
+    echo "Root Mount:     ${root_dev}"
+    echo "Slot A Part:    ${root_a:-missing} (verity: ${ver_a:-missing})"
+    echo "Slot B Part:    ${root_b:-missing} (verity: ${ver_b:-missing})"
+    echo "Boot Health:    ${bless}"
+    if [[ -d /efi/loader/entries ]]; then
+        echo ""
+        echo "systemd-boot entries:"
+        ls -1 /efi/loader/entries/ 2>/dev/null | sed 's/^/  - /'
+    fi
+}
+
+install_slot_files() {
+    local squash_src="$1"
+    local vmlinuz_src="$2"
+    local initrd_src="$3"
+
+    detect_slots
+    local target_root_part target_verity_part esp_dir
+    target_root_part="$(part_by_label "malachite-root-${TARGET_SLOT}")"
+    target_verity_part="$(part_by_label "malachite-verity-${TARGET_SLOT}")"
+
+    if [[ ! -b "${target_root_part}" || ! -b "${target_verity_part}" ]]; then
+        echo "Error: target partitions malachite-root-${TARGET_SLOT} / malachite-verity-${TARGET_SLOT} not found." >&2
+        exit 1
+    fi
+
+    esp_dir="/efi"
+    [[ -d /boot/loader/entries && ! -d /efi/loader ]] && esp_dir="/boot"
+    if [[ ! -d "${esp_dir}/loader" ]]; then
+        echo "Error: ESP loader directory not found under /efi or /boot." >&2
+        exit 1
+    fi
+
+    echo "==> Flashing rootfs image to Slot ${TARGET_SLOT^^} (${target_root_part})..."
+    local src_size src_sha dst_sha
+    src_size="$(stat -c %s "${squash_src}")"
+    src_sha="$(sha256sum "${squash_src}" | awk '{print $1}')"
+    dd if="${squash_src}" of="${target_root_part}" bs=4M status=progress conv=fsync
+    dst_sha="$(head -c "${src_size}" "${target_root_part}" | sha256sum | awk '{print $1}')"
+    if [[ "${src_sha}" != "${dst_sha}" ]]; then
+        echo "Error: rootfs write SHA-256 mismatch on ${target_root_part} (expected ${src_sha}, got ${dst_sha})." >&2
+        exit 1
+    fi
+
+    echo "==> Generating dm-verity Merkle tree on ${target_verity_part}..."
+    local verity_out roothash
+    verity_out="$(veritysetup format "${target_root_part}" "${target_verity_part}")"
+    roothash="$(echo "${verity_out}" | awk -F: '/Root hash/{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2}')"
+    if [[ ! "${roothash}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "Error: failed to extract valid dm-verity roothash." >&2
+        exit 1
+    fi
+    if ! veritysetup verify "${target_root_part}" "${target_verity_part}" "${roothash}"; then
+        echo "Error: dm-verity Merkle verification failed for ${target_root_part}." >&2
+        exit 1
+    fi
+    echo "    -> Verified roothash: ${roothash}"
+
+    local slot_boot_dir="${esp_dir}/malachite-slot-${TARGET_SLOT}"
+    mkdir -p "${slot_boot_dir}"
+    install -m 0644 "${vmlinuz_src}" "${slot_boot_dir}/vmlinuz"
+    install -m 0644 "${initrd_src}" "${slot_boot_dir}/initrd.img"
+
+    rm -f "${esp_dir}/loader/entries/malachite-slot-${TARGET_SLOT}"*.conf
+    local entry_name="malachite-slot-${TARGET_SLOT}+3-0.conf"
+    cat > "${esp_dir}/loader/entries/${entry_name}" <<EOF
+title   Malachite OS (Slot ${TARGET_SLOT^^})
+linux   /malachite-slot-${TARGET_SLOT}/vmlinuz
+initrd  /malachite-slot-${TARGET_SLOT}/initrd.img
+options ro quiet systemd.show_status=auto net.ifnames=1 mitigations=auto systemd.verity_root_data=PARTLABEL=malachite-root-${TARGET_SLOT} systemd.verity_root_hash=PARTLABEL=malachite-verity-${TARGET_SLOT} roothash=${roothash} malachite.slot=${TARGET_SLOT}
+EOF
+
+    if ! bootctl set-default "${entry_name}"; then
+        echo "Error: bootctl set-default '${entry_name}' failed." >&2
+        exit 1
+    fi
+    sync
+    echo "==> Slot ${TARGET_SLOT^^} staged with 3-boot automatic rollback counter (${entry_name})."
+    echo "    Reboot to activate; malachite-healthcheck.service will bless the slot after /api/health passes."
+}
+
+cmd_install() {
+    require_root
+    if [[ $# -eq 1 ]]; then
+        local raw_img="$1"
+        if [[ ! -f "${raw_img}" ]]; then
+            echo "Error: image not found: ${raw_img}" >&2
+            exit 1
+        fi
+        local loopdev tmp_esp tmp_root
+        tmp_esp="$(mktemp -d)"
+        tmp_root="$(mktemp -d)"
+        loopdev="$(losetup -fP --show "${raw_img}")"
+        trap 'umount "${tmp_esp}" 2>/dev/null || true; umount "${tmp_root}" 2>/dev/null || true; losetup -d "${loopdev}" 2>/dev/null || true; rm -rf "${tmp_esp}" "${tmp_root}"' EXIT
+        udevadm settle --timeout=5 2>/dev/null || sleep 1
+
+        local src_esp src_root vml initrd
+        src_esp="$(lsblk -rnpo NAME,PARTLABEL "${loopdev}" | awk '$2=="esp" || $2=="EFI System Partition" {print $1; exit}')"
+        [[ -z "${src_esp}" ]] && src_esp="${loopdev}p1"
+        src_root="$(lsblk -rnpo NAME,PARTLABEL "${loopdev}" | awk '$2=="malachite-root-a" {print $1; exit}')"
+        [[ -z "${src_root}" ]] && src_root="${loopdev}p2"
+
+        mount -o ro "${src_esp}" "${tmp_esp}"
+        vml="$(find "${tmp_esp}" -name 'vmlinuz*' -type f | head -n1)"
+        initrd="$(find "${tmp_esp}" -name 'initrd*' -o -name 'initramfs*' | head -n1)"
+        if [[ -z "${vml}" || -z "${initrd}" ]]; then
+            echo "Error: could not locate kernel/initrd inside ${raw_img} ESP." >&2
+            exit 1
+        fi
+        install_slot_files "${src_root}" "${vml}" "${initrd}"
+    elif [[ $# -eq 3 ]]; then
+        install_slot_files "$1" "$2" "$3"
+    else
+        echo "Usage: malachite-ota install <malachite-os.raw>" >&2
+        echo "   or: malachite-ota install <rootfs.squashfs> <vmlinuz> <initrd.img>" >&2
+        exit 1
+    fi
+}
+
+cmd_rollback() {
+    require_root
+    detect_slots
+    local target_root_part target_verity_part
+    target_root_part="$(part_by_label "malachite-root-${TARGET_SLOT}")"
+    target_verity_part="$(part_by_label "malachite-verity-${TARGET_SLOT}")"
+    if [[ ! -b "${target_root_part}" || ! -b "${target_verity_part}" ]]; then
+        echo "Error: rollback partitions malachite-root-${TARGET_SLOT} / malachite-verity-${TARGET_SLOT} not found." >&2
+        exit 1
+    fi
+    local esp_dir="/efi"
+    [[ -d /boot/loader/entries && ! -d /efi/loader ]] && esp_dir="/boot"
+    local other_entry
+    other_entry="$(ls -1 "${esp_dir}/loader/entries/malachite-slot-${TARGET_SLOT}"*.conf 2>/dev/null | head -n1 || true)"
+    if [[ -z "${other_entry}" ]]; then
+        echo "Error: no standby boot entry found for Slot ${TARGET_SLOT^^}." >&2
+        exit 1
+    fi
+    local base
+    base="$(basename "${other_entry}")"
+    if ! bootctl set-default "${base}"; then
+        echo "Error: bootctl set-default '${base}' failed during rollback." >&2
+        exit 1
+    fi
+    echo "==> Default boot slot switched to ${TARGET_SLOT^^} (${base}). Reboot to complete rollback."
+}
+
+case "${1:-status}" in
+    status)
+        cmd_status
+        ;;
+    install)
+        shift
+        cmd_install "$@"
+        ;;
+    rollback)
+        cmd_rollback
+        ;;
+    *)
+        echo "Usage: malachite-ota {status|install <image>|rollback}" >&2
+        exit 1
+        ;;
+esac

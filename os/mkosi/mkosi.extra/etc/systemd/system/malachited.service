@@ -1,0 +1,33 @@
+[Unit]
+Description=Malachite OS Control Plane, Live DPI & Adaptive Defense Daemon
+Documentation=https://malachiteos.com
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/malachited \
+    --listen 0.0.0.0:8443 \
+    --state-dir /var/lib/malachite \
+    --web-dir /usr/share/malachite/web \
+    --ebpf-obj /usr/lib/malachite/malachite-ebpf.o \
+    --auto-capture \
+    --apply-kernel
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+# Least-privilege hardening while retaining eBPF/netfilter/packet-capture caps
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/malachite /run/malachite /sys/fs/bpf
+RuntimeDirectory=malachite
+StateDirectory=malachite
+
+[Install]
+WantedBy=multi-user.target

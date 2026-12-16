@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Install Malachite OS binaries and Web UI bundle into the immutable image.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+if [[ -f "${REPO_ROOT}/target/release/malachited" ]]; then
+    install -Dm755 "${REPO_ROOT}/target/release/malachited" "${BUILDROOT}/usr/bin/malachited"
+else
+    echo "WARNING: target/release/malachited not found; skipping binary copy."
+fi
+
+if [[ -d "${REPO_ROOT}/web/dist" ]]; then
+    mkdir -p "${BUILDROOT}/usr/share/malachite/web"
+    cp -a "${REPO_ROOT}/web/dist/." "${BUILDROOT}/usr/share/malachite/web/"
+fi
+
+if [[ -f "${REPO_ROOT}/ebpf/malachite_xdp.o" ]]; then
+    install -Dm644 "${REPO_ROOT}/ebpf/malachite_xdp.o" "${BUILDROOT}/usr/lib/malachite/malachite_xdp.o"
+fi
+if [[ -f "${REPO_ROOT}/ebpf/malachite-xdp-ctl" ]]; then
+    install -Dm755 "${REPO_ROOT}/ebpf/malachite-xdp-ctl" "${BUILDROOT}/usr/sbin/malachite-xdp-ctl"
+fi
+if [[ -f "${REPO_ROOT}/target/bpfel-unknown-none/release/malachite-ebpf" ]]; then
+    install -Dm644 "${REPO_ROOT}/target/bpfel-unknown-none/release/malachite-ebpf" \
+        "${BUILDROOT}/usr/lib/malachite/malachite-ebpf.o"
+fi
+
+# Pre-create persistent state & journal directories inside /var (copied into writable ext4 malachite-var)
+mkdir -p "${BUILDROOT}/var/lib/malachite/ssh" \
+         "${BUILDROOT}/var/lib/malachite/ppp" \
+         "${BUILDROOT}/var/lib/malachite/bin" \
+         "${BUILDROOT}/var/lib/malachite/models" \
+         "${BUILDROOT}/var/lib/malachite/modules" \
+         "${BUILDROOT}/var/log/malachite" \
+         "${BUILDROOT}/var/log/journal"
+touch "${BUILDROOT}/var/lib/malachite/unbound-blocklist.conf"
+touch "${BUILDROOT}/var/lib/malachite/unbound-overrides.conf"
+chmod 0644 "${BUILDROOT}/var/lib/malachite/unbound-blocklist.conf" \
+           "${BUILDROOT}/var/lib/malachite/unbound-overrides.conf"
+chmod 0700 "${BUILDROOT}/var/lib/malachite/ssh" "${BUILDROOT}/var/lib/malachite/ppp"
+
+chmod +x "${BUILDROOT}/usr/lib/malachite/tune-nics.sh" \
+    "${BUILDROOT}/usr/lib/malachite/init-ssh.sh" \
+    "${BUILDROOT}/usr/bin/malachite-console" \
+    "${BUILDROOT}/usr/local/bin/malachite-threatfeed-sync" \
+    "${BUILDROOT}/usr/sbin/malachite-install-nvme" \
+    "${BUILDROOT}/usr/sbin/malachite-wan-setup" \
+    "${BUILDROOT}/usr/sbin/malachite-ota" \
+    "${BUILDROOT}/usr/sbin/malachite-suricata-update" \
+    "${BUILDROOT}/usr/sbin/malachite-ai-pull" \
+    "${BUILDROOT}/usr/sbin/malachite-ssh-keys" \
+    "${BUILDROOT}/usr/sbin/malachite-silicom-unbypass" || true
+
+# Strip build-time SSH host keys so first boot generates unique persistent keys in /var/lib/malachite/ssh
+rm -f "${BUILDROOT}/etc/ssh/ssh_host_"* || true
+
+if [[ -f "${BUILDROOT}/root/.ssh/authorized_keys" ]]; then
+    chmod 0700 "${BUILDROOT}/root/.ssh"
+    chmod 0600 "${BUILDROOT}/root/.ssh/authorized_keys"
+fi
+
+# Mask TPM2 PCR-lock units on unsigned builds
+for unit in \
+    systemd-tpm2-setup.service \
+    systemd-tpm2-setup-early.service \
+    systemd-pcrlock-machine-id.service \
+    systemd-pcrlock-file-system.service \
+    systemd-pcrlock-firmware-code.service \
+    systemd-pcrlock-firmware-config.service \
+    systemd-pcrlock-secureboot-policy.service \
+    systemd-pcrlock-secureboot-authority.service \
+    systemd-pcrlock-make-policy.service; do
+    systemctl --root="${BUILDROOT}" mask "${unit}" || true
+done
+
+systemctl --root="${BUILDROOT}" enable systemd-networkd.service nftables.service unbound.service malachite-nic-tune.service malachite-ssh-init.service ssh.service malachite-xdp.service malachite-llm.service malachite-threatfeed-sync.timer malachited.service malachite-healthcheck.service || true

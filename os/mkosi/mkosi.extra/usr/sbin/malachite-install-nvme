@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Malachite OS Bare-Metal NVMe / SSD Self-Installer
+# Clones the booted immutable GPT + ESP + A/B dm-verity slots + malachite-var onto an
+# internal NVMe/SATA disk, preserves USB-provisioned SSH keys & admin password seed,
+# and expands `malachite-var` to fill the target drive.
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Error: must run as root."
+    exit 1
+fi
+
+BOOT_SRC=""
+for mp in /var /efi /boot; do
+    src="$(findmnt -n -o SOURCE "${mp}" 2>/dev/null || true)"
+    if [[ -n "${src}" && -b "${src}" ]]; then
+        BOOT_SRC="${src}"
+        break
+    fi
+done
+BOOT_DISK=""
+if [[ -n "${BOOT_SRC}" ]]; then
+    pk="$(lsblk -no PKNAME "${BOOT_SRC}" 2>/dev/null | head -n1)"
+    [[ -n "${pk}" ]] && BOOT_DISK="/dev/${pk}"
+fi
+
+echo "=== Malachite OS Bare-Metal Disk Installer ==="
+echo "Booted source disk: ${BOOT_DISK:-unknown}"
+echo ""
+echo "Available block devices:"
+lsblk -d -o NAME,SIZE,MODEL,TRAN,TYPE | grep -E 'NAME|disk'
+echo ""
+
+read -rp "Enter target disk to WIPE and install Malachite OS (e.g. /dev/nvme0n1): " TARGET
+if [[ ! -b "${TARGET}" ]]; then
+    echo "Error: '${TARGET}' is not a valid block device."
+    exit 1
+fi
+if [[ "${TARGET}" == "${BOOT_DISK}" ]]; then
+    echo "Error: Refusing to overwrite the currently booted disk (${BOOT_DISK})."
+    exit 1
+fi
+
+echo ""
+echo "WARNING: ALL DATA ON ${TARGET} WILL BE PERMANENTLY ERASED!"
+read -rp "Type INSTALL to confirm: " CONFIRM
+if [[ "${CONFIRM}" != "INSTALL" ]]; then
+    echo "Aborted."
+    exit 0
+fi
+
+if [[ -z "${BOOT_DISK}" || ! -b "${BOOT_DISK}" ]]; then
+    echo "Could not auto-detect booted source disk; flash malachite-os-x86_64.raw directly with dd."
+    exit 1
+fi
+
+# Compute exact byte span from start of BOOT_DISK through the end of the last GPT partition
+if ! DUMP_OUT="$(sfdisk --dump "${BOOT_DISK}")"; then
+    echo "Error: failed to inspect partition table on ${BOOT_DISK}." >&2
+    exit 1
+fi
+LAST_END_SECTOR="$(printf '%s\n' "${DUMP_OUT}" | awk '{
+    start=""; sz=""
+    for (i=1; i<=NF; i++) {
+        gsub(/,/, "", $i)
+        if ($i ~ /^start=/) { sub(/^start=/, "", $i); start=$i }
+        if ($i ~ /^size=/)  { sub(/^size=/, "", $i); sz=$i }
+    }
+    if (start != "" && sz != "") {
+        end = start + sz
+        if (end > max) max = end
+    }
+} END { if (max > 0) print max + 2048; else print 0 }')"
+if [[ -z "${LAST_END_SECTOR}" || "${LAST_END_SECTOR}" -le 2048 ]]; then
+    echo "Error: could not determine valid GPT partition span on ${BOOT_DISK}." >&2
+    exit 1
+fi
+# 4 MiB blocks = 8192 x 512B sectors
+COPY_COUNT=$(( (LAST_END_SECTOR + 8191) / 8192 ))
+
+echo "Flushing caches and cloning GPT + ESP + A/B root/verity + /var (${COPY_COUNT} x 4M blocks) from ${BOOT_DISK} -> ${TARGET}..."
+trap 'echo "Error: NVMe installation aborted on ${TARGET}; target partition table may be incomplete." >&2' ERR
+sync
+dd if="${BOOT_DISK}" of="${TARGET}" bs=4M count="${COPY_COUNT}" status=progress conv=fsync
+sync
+
+echo "Repairing backup GPT header and expanding malachite-var partition to full capacity..."
+if ! sgdisk -e "${TARGET}"; then
+    echo "Error: failed to repair backup GPT header on ${TARGET}." >&2
+    exit 1
+fi
+partx -u "${TARGET}" || partprobe "${TARGET}" || true
+udevadm settle --timeout=5 2>/dev/null || sleep 1
+
+VAR_PART="$(lsblk -rnpo NAME,PARTLABEL "${TARGET}" | awk '$2=="malachite-var"{print $1; exit}')"
+if [[ -z "${VAR_PART}" ]]; then
+    echo "Warning: Could not find PARTLABEL=malachite-var on ${TARGET}; skipping auto-expand."
+else
+    VAR_PART_NUM="$(echo "${VAR_PART}" | grep -oE '[0-9]+$')"
+    if [[ -n "${VAR_PART_NUM}" ]]; then
+        echo ", +" | sfdisk -N "${VAR_PART_NUM}" "${TARGET}"
+        partx -u "${TARGET}" || partprobe "${TARGET}" || true
+        udevadm settle --timeout=5 2>/dev/null || sleep 1
+        VAR_FSTYPE="$(blkid -o value -s TYPE "${VAR_PART}" 2>/dev/null || true)"
+        if [[ "${VAR_FSTYPE}" == ext* ]]; then
+            e2fsck -f -p "${VAR_PART}" || true
+            resize2fs "${VAR_PART}"
+        else
+            echo "Warning: ${VAR_PART} filesystem is '${VAR_FSTYPE:-unknown}', skipping resize2fs."
+        fi
+    fi
+fi
+trap - ERR
+
+# Offer to add an SSH public key right away if none were provisioned on USB
+if [[ ! -s /var/lib/malachite/ssh/authorized_keys ]]; then
+    echo ""
+    read -rp "No SSH authorized keys found yet. Add an SSH key now before rebooting? [y/N]: " add_ssh
+    if [[ "${add_ssh:-n}" =~ ^[Yy]$ ]] && [[ -x /usr/sbin/malachite-ssh-keys ]]; then
+        /usr/sbin/malachite-ssh-keys || true
+    fi
+fi
+
+sync
+echo ""
+echo "Installation complete! Remove the USB stick and reboot into Malachite OS on ${TARGET}."

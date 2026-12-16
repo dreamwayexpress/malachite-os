@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Malachite OS In-RAM DNS Shield & Native XDP Threat-Intel Sync
+# 1. Downloads OISD Big (zero-FP ad/tracker/TV-telemetry/malware, native Unbound format)
+#    + Hagezi Threat-Intel Mini (malware/phishing/C2 domains) into Unbound RAM (`always_null`)
+#    and validates atomically with `unbound-checkconf` before reloading Unbound.
+# 2. Downloads live botnet C2 / compromised IPv4 feeds (abuse.ch Feodo + Emerging Threats)
+#    and injects them straight into the native `xdpdrv` BPF drop map (`blocked_ipv4`) with 26h TTL.
+
+UNBOUND_CONF="${UNBOUND_CONF:-/var/lib/malachite/unbound.conf}"
+[[ -f "$UNBOUND_CONF" ]] || UNBOUND_CONF="/etc/unbound/malachite-unbound.conf"
+BLOCKLIST_OUT="/var/lib/malachite/unbound-blocklist.conf"
+XDP_CTL="/usr/sbin/malachite-xdp-ctl"
+[[ -x "$XDP_CTL" ]] || XDP_CTL="/var/lib/malachite/bin/malachite-xdp-ctl"
+[[ -x "$XDP_CTL" ]] || XDP_CTL="/usr/local/bin/malachite-xdp-ctl"
+TMP_DIR="$(mktemp -d /tmp/malachite-feeds.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "==> [1/2] Syncing In-RAM Unbound DNS Shield (OISD Big — ads, trackers, TV telemetry & malware)..."
+curl -fsSL --max-time 45 "https://big.oisd.nl/unbound" -o "$TMP_DIR/oisd.conf" || true
+
+grep -hE '^[[:space:]]*local-zone:[[:space:]]*"[a-zA-Z0-9._-]+"[[:space:]]+(always_null|always_nxdomain|always_refuse|static)' \
+    "$TMP_DIR/oisd.conf" 2>/dev/null \
+    | sed -E 's/^[[:space:]]*local-zone:[[:space:]]*"([^"]+)".*/    local-zone: "\1" always_null/' \
+    | grep -vE '"\.(lan|local)\."|"(lan|local)\."|steampowered\.com|steamcontent\.com|steamstatic\.com' \
+    | sort -u > "$TMP_DIR/combined.conf" || true
+
+DOMAIN_COUNT="$(wc -l < "$TMP_DIR/combined.conf" || echo 0)"
+if (( DOMAIN_COUNT > 1000 )); then
+    cp "$TMP_DIR/combined.conf" "${BLOCKLIST_OUT}.new"
+    sed "s|${BLOCKLIST_OUT}|${BLOCKLIST_OUT}.new|g" "$UNBOUND_CONF" > "$TMP_DIR/test-unbound.conf"
+    if unbound-checkconf "$TMP_DIR/test-unbound.conf" >/dev/null 2>&1; then
+        mv "${BLOCKLIST_OUT}.new" "$BLOCKLIST_OUT"
+        chown unbound:unbound "$BLOCKLIST_OUT" 2>/dev/null || true
+        chmod 0644 "$BLOCKLIST_OUT"
+        systemctl reload-or-restart unbound.service
+        echo "  + Loaded ${DOMAIN_COUNT} blocked domains into Unbound RAM (validated via unbound-checkconf)"
+    else
+        rm -f "${BLOCKLIST_OUT}.new"
+        echo "  ! unbound-checkconf rejected staged blocklist; keeping previous DNS state intact" >&2
+    fi
+else
+    echo "  ! Downloaded only ${DOMAIN_COUNT} domains; keeping previous blocklist intact"
+fi
+
+echo "==> [2/2] Syncing Live Botnet C2 IPs into Native xdpdrv BPF Drop Map..."
+if [[ -x "$XDP_CTL" && -e /sys/fs/bpf/malachite/blocked_ipv4 ]]; then
+    curl -fsSL --max-time 20 "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt" -o "$TMP_DIR/feodo.txt" || true
+    curl -fsSL --max-time 20 "https://rules.emergingthreats.net/blockrules/compromised-ips.txt" -o "$TMP_DIR/et.txt" || true
+
+    grep -hEo '^[0-9]{1,3}(\.[0-9]{1,3}){3}' "$TMP_DIR/feodo.txt" "$TMP_DIR/et.txt" 2>/dev/null \
+        | grep -vE '^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)' \
+        | sort -u | head -n 4000 > "$TMP_DIR/c2_ips.txt" || true
+
+    IP_COUNT=0
+    while IFS= read -r ip; do
+        [[ -z "$ip" ]] && continue
+        "$XDP_CTL" block "$ip" 93600 >/dev/null 2>&1 && IP_COUNT=$((IP_COUNT + 1)) || true
+    done < "$TMP_DIR/c2_ips.txt"
+    echo "  + Loaded ${IP_COUNT} live C2 / compromised IPs into native xdpdrv BPF drop map (26h TTL)"
+else
+    echo "  ! XDP pinned map not active; skipping BPF C2 injection"
+fi

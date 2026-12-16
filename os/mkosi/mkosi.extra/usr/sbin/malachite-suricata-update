@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Malachite OS Suricata 7 Rule Fetcher, Noise Filter & Interface Configurator
+# Downloads Emerging Threats Open (BSD-3-Clause) signatures when WAN is up,
+# strips low-signal corporate policy/chat/game signatures to prevent false positives,
+# and writes /var/lib/malachite/suricata.yaml targeting the active WAN + br-lan.
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Error: must run as root." >&2
+    exit 1
+fi
+
+RULES_DIR="/var/lib/suricata/rules"
+RULES_OUT="${RULES_DIR}/suricata.rules"
+YAML_OUT="/var/lib/malachite/suricata.yaml"
+WAN_IFACE="$(cat /run/malachite-wan1-iface 2>/dev/null || ip route show default | awk '{print $5; exit}')"
+LAN_IFACE="br-lan"
+
+mkdir -p "${RULES_DIR}" /var/lib/malachite /var/log/suricata
+
+cat > "${YAML_OUT}" <<EOF
+%YAML 1.1
+---
+vars:
+  address-groups:
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+    EXTERNAL_NET: "!\$HOME_NET"
+
+default-log-dir: /var/log/suricata/
+stats:
+  enabled: no
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert:
+            tagged-packets: yes
+
+af-packet:
+  - interface: ${WAN_IFACE:-eth0}
+    threads: auto
+    cluster-id: 99
+    cluster-type: cluster_flow
+    tpacket-v3: yes
+  - interface: ${LAN_IFACE}
+    threads: auto
+    cluster-id: 98
+    cluster-type: cluster_flow
+    tpacket-v3: yes
+
+default-rule-path: ${RULES_DIR}
+rule-files:
+  - suricata.rules
+EOF
+
+TMP_TAR="$(mktemp)"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -f "${TMP_TAR}"; rm -rf "${TMP_DIR}"' EXIT
+
+echo "==> Downloading Emerging Threats Open Suricata 7 ruleset..."
+curl -fsSL "https://rules.emergingthreats.net/open/suricata-7.0/emerging.rules.tar.gz" -o "${TMP_TAR}"
+tar -xzf "${TMP_TAR}" -C "${TMP_DIR}"
+
+echo "==> Filtering noisy INFO/POLICY/CHAT/GAMES rules for clean home/SMB NGFW operation..."
+python3 - "${TMP_DIR}" "${RULES_OUT}.tmp" <<'PY'
+import glob, os, sys
+
+src_root, dst_path = sys.argv[1], sys.argv[2]
+noisy = (
+    "ET INFO ",
+    "ET POLICY ",
+    "ET GAMES ",
+    "ET CHAT ",
+    "ET USER_AGENTS ",
+    "ET HUNTING ",
+    "ET P2P ",
+    "ET ADWARE_PUP ",
+    "ET INAPPROPRIATE ",
+)
+kept = 0
+dropped = 0
+with open(dst_path, "w", encoding="utf-8", errors="replace") as out:
+    for path in sorted(glob.glob(os.path.join(src_root, "**", "*.rules"), recursive=True)):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                upper = s.upper()
+                if any(tok in upper for tok in noisy) or "POSSIBLE SSDP AMPLIFICATION" in upper:
+                    dropped += 1
+                    continue
+                out.write(line)
+                kept += 1
+print(f"Kept {kept} high-signal rules (filtered {dropped} informational/policy rules).")
+PY
+
+mv -f "${RULES_OUT}.tmp" "${RULES_OUT}"
+chmod 0644 "${RULES_OUT}"
+mkdir -p /run/systemd/system/suricata.service.d
+cat > /run/systemd/system/suricata.service.d/20-malachite.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/suricata -c ${YAML_OUT} --af-packet -F /dev/null
+EOF
+systemctl daemon-reload
+systemctl restart suricata || true
+echo "==> Suricata configured on ${WAN_IFACE:-auto} + ${LAN_IFACE}."

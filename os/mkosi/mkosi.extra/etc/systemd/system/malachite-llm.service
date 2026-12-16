@@ -1,0 +1,29 @@
+[Unit]
+Description=Malachite On-Box Local AI Server (Optional llama.cpp)
+After=network.target var.mount
+Before=malachited.service
+ConditionPathExists=/usr/local/bin/llama-server
+ConditionPathExists=/var/lib/malachite/models/malachite-netsec-3b.gguf
+
+[Service]
+Type=simple
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+ExecStart=/usr/local/bin/llama-server \
+    -m /var/lib/malachite/models/malachite-netsec-3b.gguf \
+    -fa on \
+    --cache-reuse 64 \
+    --alias malachite-netsec-3b \
+    --host 127.0.0.1 \
+    --port 8081 \
+    -c 8192 \
+    -np 2 \
+    -t 4 \
+    -tb 4 \
+    --poll 0
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

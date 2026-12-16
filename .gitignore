@@ -1,0 +1,50 @@
+# Target & Build Artifacts
+/target
+**/target
+/dist
+/build
+*.raw
+*.img
+*.qcow2
+*.iso
+*.efi
+*.squashfs
+*.verity
+
+# Node / Web UI
+web/node_modules
+web/dist
+web/.vite
+*.log
+npm-debug.log*
+
+# Local runtime state / databases / secrets
+/var/
+__pycache__/
+*.pyc
+/training/.venv*
+/training/out/
+/training/data/*.jsonl
+*.gguf
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+*.pem
+*.key
+*.crt
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Compiled eBPF/XDP artifacts (rebuilt from ebpf/*.c)
+ebpf/*.o
+ebpf/malachite-xdp-ctl
+
+# Local device backups (contain Wi-Fi PSKs / private keys — never commit!)
+backups/
+site/Wordpress-credentials.txt

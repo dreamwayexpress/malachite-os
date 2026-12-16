@@ -1,0 +1,38 @@
+[package]
+name = "malachited"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+malachite-common = { path = "../malachite-common", features = ["user"] }
+malachite-dpi = { path = "../malachite-dpi" }
+malachite-ml = { path = "../malachite-ml" }
+malachite-config = { path = "../malachite-config" }
+malachite-ai = { path = "../malachite-ai" }
+malachite-qos = { path = "../malachite-qos" }
+
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }

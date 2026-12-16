@@ -1,0 +1,12 @@
+[Unit]
+Description=Malachite OS A/B Boot Health Verification
+After=malachited.service
+Requires=malachited.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for i in $(seq 1 20); do (curl -sfk https://127.0.0.1:8443/api/health || curl -sf http://127.0.0.1:8443/api/health) && exit 0; sleep 1; done; exit 1'
+ExecStartPost=/usr/lib/systemd/systemd-bless-boot good
+
+[Install]
+WantedBy=multi-user.target

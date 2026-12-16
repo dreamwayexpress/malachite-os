@@ -1,0 +1,31 @@
+FROM docker.io/library/debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    mkosi \
+    apt \
+    dpkg \
+    ca-certificates \
+    systemd \
+    systemd-repart \
+    systemd-boot-efi \
+    systemd-ukify \
+    squashfs-tools \
+    cryptsetup-bin \
+    dosfstools \
+    e2fsprogs \
+    mtools \
+    gdisk \
+    zstd \
+    cpio \
+    kmod \
+    udev \
+    bubblewrap \
+    python3 \
+    xz-utils \
+    gnupg \
+    debian-archive-keyring \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
