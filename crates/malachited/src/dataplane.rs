@@ -583,14 +583,22 @@ fn flush_conntrack_for_ip(ip_str: &str) {
         match Command::new("conntrack").args(["-D", flag, ip_str]).output() {
             Ok(out) => {
                 if !out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stderr.contains("0 flow entries have been deleted") {
+                    if !stdout.contains("0 flow entries have been deleted")
+                        && !stderr.contains("0 flow entries have been deleted")
+                    {
+                        let detail = if !stderr.trim().is_empty() {
+                            stderr.trim()
+                        } else {
+                            stdout.trim()
+                        };
                         tracing::warn!(
                             "conntrack -D {} {} failed (status {:?}): {}",
                             flag,
                             ip_str,
                             out.status.code(),
-                            stderr.trim()
+                            detail
                         );
                     }
                 }

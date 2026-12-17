@@ -2,6 +2,8 @@
 Description=Malachite OS A/B Boot Health Verification
 After=malachited.service nftables.service systemd-networkd.service
 Requires=malachited.service
+Before=boot-complete.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
@@ -10,3 +12,4 @@ ExecStart=/usr/lib/malachite/healthcheck.sh
 
 [Install]
 WantedBy=multi-user.target
+RequiredBy=boot-complete.target

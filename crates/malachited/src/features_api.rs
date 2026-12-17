@@ -51,21 +51,14 @@ fn unbound_control_args<'a>(subcmd: &'a [&'a str]) -> Vec<&'a str> {
     args
 }
 
-pub(crate) async fn sync_unbound_if_enabled(
-    apply_kernel: bool,
-    cfg: &RouterConfig,
-) -> Result<(), String> {
-    if !apply_kernel {
-        return Ok(());
-    }
-    let text = compile_unbound_overrides(cfg);
+async fn write_unbound_overrides_files(text: &str) -> Result<(), String> {
     // Write inside /var/lib/malachite (writable even on immutable dm-verity rootfs)
     tokio::fs::create_dir_all("/var/lib/malachite")
         .await
         .map_err(|e| format!("Failed to create /var/lib/malachite: {}", e))?;
     let tmp_path = "/var/lib/malachite/.unbound-overrides.conf.tmp";
     let dst_path = "/var/lib/malachite/unbound-overrides.conf";
-    tokio::fs::write(tmp_path, &text)
+    tokio::fs::write(tmp_path, text)
         .await
         .map_err(|e| format!("Failed to write {}: {}", tmp_path, e))?;
     #[cfg(unix)]
@@ -81,21 +74,118 @@ pub(crate) async fn sync_unbound_if_enabled(
         .await
         .map_err(|e| format!("Failed to replace {}: {}", dst_path, e))?;
     if tokio::fs::create_dir_all("/etc/unbound/unbound.conf.d").await.is_ok() {
-        let _ = tokio::fs::write("/etc/unbound/unbound.conf.d/malachite-overrides.conf", &text).await;
+        let _ = tokio::fs::write("/etc/unbound/unbound.conf.d/malachite-overrides.conf", text).await;
     }
+    Ok(())
+}
+
+pub(crate) async fn sync_unbound_if_enabled(
+    apply_kernel: bool,
+    cfg: &RouterConfig,
+    rollback_cfg: Option<&RouterConfig>,
+) -> Result<(), String> {
+    if !apply_kernel {
+        return Ok(());
+    }
+    let text = compile_unbound_overrides(cfg);
+    write_unbound_overrides_files(&text).await?;
     let args = unbound_control_args(&["reload"]);
-    let out = Command::new("unbound-control")
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to invoke unbound-control reload: {}", e))?;
+    let out = match Command::new("unbound-control").args(&args).output().await {
+        Ok(o) => o,
+        Err(e) => {
+            if let Some(prev) = rollback_cfg {
+                let prev_text = compile_unbound_overrides(prev);
+                let _ = write_unbound_overrides_files(&prev_text).await;
+            }
+            return Err(format!("Failed to invoke unbound-control reload: {}", e));
+        }
+    };
     if !out.status.success() {
+        if let Some(prev) = rollback_cfg {
+            let prev_text = compile_unbound_overrides(prev);
+            let _ = write_unbound_overrides_files(&prev_text).await;
+        }
         return Err(format!(
             "unbound-control reload failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(())
+}
+
+fn dns_policy_digest(cfg: &RouterConfig) -> String {
+    serde_json::to_string(&(&cfg.dns_shield, &cfg.dns_overrides)).unwrap_or_default()
+}
+
+/// Validate and apply a DNS policy/override change to Unbound before committing the config revision.
+pub(crate) async fn commit_dns_config_with_sync<F, D>(
+    ctx: &AppContext,
+    author: &str,
+    commit_msg: String,
+    audit_action: &str,
+    audit_target: &str,
+    audit_details: D,
+    mut mutate: F,
+) -> Result<(u64, RouterConfig), (StatusCode, String)>
+where
+    F: FnMut(&mut RouterConfig) -> bool,
+    D: FnOnce(u64) -> String,
+{
+    let (apply_kernel, prev_cfg, cand, prev_digest) = {
+        let guard = ctx.state.read().await;
+        let prev_cfg = guard.config_store.current().clone();
+        let mut cand = prev_cfg.clone();
+        if !mutate(&mut cand) {
+            return Ok((guard.config_store.current_revision(), prev_cfg));
+        }
+        if let Err(e) = malachite_config::ConfigStore::validate(&cand) {
+            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+        }
+        (
+            guard.apply_kernel,
+            prev_cfg.clone(),
+            cand,
+            dns_policy_digest(&prev_cfg),
+        )
+    };
+
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cand, Some(&prev_cfg)).await {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+
+    let conflict_resync = {
+        let mut guard = ctx.state.write().await;
+        let cur_cfg = guard.config_store.current().clone();
+        if dns_policy_digest(&cur_cfg) != prev_digest {
+            Some((guard.apply_kernel, cur_cfg))
+        } else {
+            let mut final_cand = cur_cfg;
+            let _ = mutate(&mut final_cand);
+            match guard.config_store.commit(final_cand, author, &commit_msg, None) {
+                Ok((rev, _)) => {
+                    persist_latest(&mut guard);
+                    let details = audit_details(rev);
+                    guard.store.record_audit(author, audit_action, audit_target, &details);
+                    return Ok((rev, guard.config_store.current().clone()));
+                }
+                Err(e) => {
+                    let prev = guard.config_store.current().clone();
+                    let ak = guard.apply_kernel;
+                    drop(guard);
+                    let _ = sync_unbound_if_enabled(ak, &prev, None).await;
+                    return Err((StatusCode::BAD_REQUEST, e.to_string()));
+                }
+            }
+        }
+    };
+
+    if let Some((ak, cur_cfg)) = conflict_resync {
+        let _ = sync_unbound_if_enabled(ak, &cur_cfg, None).await;
+    }
+    Err((
+        StatusCode::CONFLICT,
+        "Concurrent DNS configuration change detected; retry".into(),
+    ))
 }
 
 fn read_ap_ctl_token(cfg: &RouterConfig) -> Option<String> {
@@ -522,56 +612,56 @@ pub async fn upsert_dns_override(
     }
     ovr.hostname = ovr.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     ovr.ip = ovr.ip.trim().to_string();
-    let (apply_kernel, cfg_clone, overrides) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        if let Some(pos) = cand.dns_overrides.iter().position(|o| o.id == ovr.id || o.hostname == ovr.hostname) {
-            cand.dns_overrides[pos] = ovr.clone();
-        } else {
-            cand.dns_overrides.push(ovr.clone());
-        }
-        match guard
-            .config_store
-            .commit(cand, "admin", &format!("DNS override {} -> {}", ovr.hostname, ovr.ip), None)
-        {
-            Ok(_) => {
-                persist_latest(&mut guard);
-                guard.store.record_audit("admin", "dns_override_upsert", &ovr.hostname, &ovr.ip);
-                (guard.apply_kernel, guard.config_store.current().clone(), guard.config_store.current().dns_overrides.clone())
+    let msg = format!("DNS override {} -> {}", ovr.hostname, ovr.ip);
+    let ip_copy = ovr.ip.clone();
+    match commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        msg,
+        "dns_override_upsert",
+        &ovr.hostname,
+        |_| ip_copy,
+        |cand| {
+            if let Some(pos) = cand
+                .dns_overrides
+                .iter()
+                .position(|o| o.id == ovr.id || o.hostname == ovr.hostname)
+            {
+                cand.dns_overrides[pos] = ovr.clone();
+            } else {
+                cand.dns_overrides.push(ovr.clone());
             }
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            true
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => ok(json!({ "ok": true, "overrides": cfg.dns_overrides })),
+        Err((code, msg)) => err(code, msg),
     }
-    ok(json!({ "ok": true, "overrides": overrides }))
 }
 
 pub async fn delete_dns_override(
     State(ctx): State<AppContext>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let (apply_kernel, cfg_clone, overrides) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        cand.dns_overrides.retain(|o| o.id != id);
-        match guard
-            .config_store
-            .commit(cand, "admin", &format!("Deleted DNS override '{}'", id), None)
-        {
-            Ok(_) => {
-                persist_latest(&mut guard);
-                guard.store.record_audit("admin", "dns_override_delete", &id, "Removed local DNS record");
-                (guard.apply_kernel, guard.config_store.current().clone(), guard.config_store.current().dns_overrides.clone())
-            }
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    match commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        format!("Deleted DNS override '{}'", id),
+        "dns_override_delete",
+        &id,
+        |_| "Removed local DNS record".to_string(),
+        |cand| {
+            cand.dns_overrides.retain(|o| o.id != id);
+            true
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => ok(json!({ "ok": true, "overrides": cfg.dns_overrides })),
+        Err((code, msg)) => err(code, msg),
     }
-    ok(json!({ "ok": true, "overrides": overrides }))
 }
 
 pub async fn remove_dns_block(
@@ -579,26 +669,25 @@ pub async fn remove_dns_block(
     Path(domain): Path<String>,
 ) -> impl IntoResponse {
     let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let (apply_kernel, cfg_clone, shield) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        cand.dns_shield.custom_blocked_domains.retain(|d| !d.eq_ignore_ascii_case(&dom));
-        match guard
-            .config_store
-            .commit(cand, "admin", &format!("Unblocked DNS domain '{}'", dom), None)
-        {
-            Ok(_) => {
-                persist_latest(&mut guard);
-                guard.store.record_audit("admin", "dns_shield_unblock", &dom, "Removed custom block");
-                (guard.apply_kernel, guard.config_store.current().clone(), guard.config_store.current().dns_shield.clone())
-            }
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    match commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        format!("Unblocked DNS domain '{}'", dom),
+        "dns_shield_unblock",
+        &dom,
+        |_| "Removed custom block".to_string(),
+        |cand| {
+            cand.dns_shield
+                .custom_blocked_domains
+                .retain(|d| !d.eq_ignore_ascii_case(&dom));
+            true
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => ok(json!({ "ok": true, "dns_shield": cfg.dns_shield })),
+        Err((code, msg)) => err(code, msg),
     }
-    ok(json!({ "ok": true, "dns_shield": shield }))
 }
 
 pub async fn add_dns_allow(
@@ -606,28 +695,25 @@ pub async fn add_dns_allow(
     Json(req): Json<DomainReq>,
 ) -> impl IntoResponse {
     let dom = req.domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let (apply_kernel, cfg_clone, shield) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        if !dom.is_empty() && !cand.dns_shield.custom_allowed_domains.contains(&dom) {
-            cand.dns_shield.custom_allowed_domains.insert(0, dom.clone());
-        }
-        match guard
-            .config_store
-            .commit(cand, "admin", &format!("Allowlisted DNS domain '{}'", dom), None)
-        {
-            Ok(_) => {
-                persist_latest(&mut guard);
-                guard.store.record_audit("admin", "dns_shield_allow", &dom, "Added to DNS allowlist");
-                (guard.apply_kernel, guard.config_store.current().clone(), guard.config_store.current().dns_shield.clone())
+    match commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        format!("Allowlisted DNS domain '{}'", dom),
+        "dns_shield_allow",
+        &dom,
+        |_| "Added to DNS allowlist".to_string(),
+        |cand| {
+            if !dom.is_empty() && !cand.dns_shield.custom_allowed_domains.contains(&dom) {
+                cand.dns_shield.custom_allowed_domains.insert(0, dom.clone());
             }
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            true
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => ok(json!({ "ok": true, "dns_shield": cfg.dns_shield })),
+        Err((code, msg)) => err(code, msg),
     }
-    ok(json!({ "ok": true, "dns_shield": shield }))
 }
 
 pub async fn remove_dns_allow(
@@ -635,26 +721,25 @@ pub async fn remove_dns_allow(
     Path(domain): Path<String>,
 ) -> impl IntoResponse {
     let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let (apply_kernel, cfg_clone, shield) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        cand.dns_shield.custom_allowed_domains.retain(|d| !d.eq_ignore_ascii_case(&dom));
-        match guard
-            .config_store
-            .commit(cand, "admin", &format!("Removed DNS allowlist '{}'", dom), None)
-        {
-            Ok(_) => {
-                persist_latest(&mut guard);
-                guard.store.record_audit("admin", "dns_shield_allow_remove", &dom, "Removed allowlist entry");
-                (guard.apply_kernel, guard.config_store.current().clone(), guard.config_store.current().dns_shield.clone())
-            }
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    match commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        format!("Removed DNS allowlist '{}'", dom),
+        "dns_shield_allow_remove",
+        &dom,
+        |_| "Removed allowlist entry".to_string(),
+        |cand| {
+            cand.dns_shield
+                .custom_allowed_domains
+                .retain(|d| !d.eq_ignore_ascii_case(&dom));
+            true
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => ok(json!({ "ok": true, "dns_shield": cfg.dns_shield })),
+        Err((code, msg)) => err(code, msg),
     }
-    ok(json!({ "ok": true, "dns_shield": shield }))
 }
 
 pub async fn get_unbound_stats() -> impl IntoResponse {

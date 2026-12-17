@@ -1822,43 +1822,26 @@ async fn update_dns_shield(
     State(ctx): State<AppContext>,
     Json(dns): Json<DnsShieldConfig>,
 ) -> impl IntoResponse {
-    let sync_ctx = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        cand.dns_shield = dns.clone();
-        match guard
-            .config_store
-            .commit(cand, "admin", "Updated DNS Shield & AI DGA Sinkhole policy", None)
-        {
-            Ok((rev, _)) => {
-                if let Some(latest) = guard.config_store.history().first() {
-                    let _ = guard.store.save_config_revision(latest);
-                }
-                guard.store.record_audit(
-                    "admin",
-                    "update_dns_shield",
-                    &dns.upstream_dot,
-                    &format!("enabled={} ai_dga_sinkhole={} (rev #{})", dns.enabled, dns.auto_sinkhole_ai_dga, rev),
-                );
-                (guard.apply_kernel, guard.config_store.current().clone())
-            }
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
-    };
-    if let Err(e) = crate::features_api::sync_unbound_if_enabled(sync_ctx.0, &sync_ctx.1).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response();
+    let upstream = dns.upstream_dot.clone();
+    let enabled = dns.enabled;
+    let dga = dns.auto_sinkhole_ai_dga;
+    match crate::features_api::commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        "Updated DNS Shield & AI DGA Sinkhole policy".to_string(),
+        "update_dns_shield",
+        &upstream,
+        |rev| format!("enabled={} ai_dga_sinkhole={} (rev #{})", enabled, dga, rev),
+        |cand| {
+            cand.dns_shield = dns.clone();
+            true
+        },
+    )
+    .await
+    {
+        Ok(_) => (StatusCode::OK, Json(serde_json::to_value(dns).unwrap())).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
-    (StatusCode::OK, Json(serde_json::to_value(dns).unwrap())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1871,42 +1854,27 @@ async fn add_dns_block(
     Json(req): Json<AddDnsBlockReq>,
 ) -> impl IntoResponse {
     let domain = req.domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let (apply_kernel, cfg_snapshot, shield) = {
-        let mut guard = ctx.state.write().await;
-        let mut cand = guard.config_store.current().clone();
-        let mut changed = false;
-        if !domain.is_empty() && !cand.dns_shield.custom_blocked_domains.contains(&domain) {
-            cand.dns_shield.custom_blocked_domains.insert(0, domain.clone());
-            // ConfigStore::validate enforces RFC1035 syntax and the 4096-entry cap.
-            if let Err(e) = guard
-                .config_store
-                .commit(cand, "admin", &format!("DNS Shield blocked '{}'", domain), None)
-            {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() })))
-                    .into_response();
+    match crate::features_api::commit_dns_config_with_sync(
+        &ctx,
+        "admin",
+        format!("DNS Shield blocked '{}'", domain),
+        "dns_shield_block",
+        &domain,
+        |_| "Added to custom DNS sinkhole".to_string(),
+        |cand| {
+            if !domain.is_empty() && !cand.dns_shield.custom_blocked_domains.contains(&domain) {
+                cand.dns_shield.custom_blocked_domains.insert(0, domain.clone());
+                true
+            } else {
+                false
             }
-            if let Some(latest) = guard.config_store.history().first() {
-                let _ = guard.store.save_config_revision(latest);
-            }
-            guard
-                .store
-                .record_audit("admin", "dns_shield_block", &domain, "Added to custom DNS sinkhole");
-            changed = true;
-        }
-        (
-            changed && guard.apply_kernel,
-            guard.config_store.current().clone(),
-            guard.config_store.current().dns_shield.clone(),
-        )
-    };
-    if let Err(e) = crate::features_api::sync_unbound_if_enabled(apply_kernel, &cfg_snapshot).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response();
+        },
+    )
+    .await
+    {
+        Ok((_, cfg)) => (StatusCode::OK, Json(serde_json::to_value(&cfg.dns_shield).unwrap())).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
-    (StatusCode::OK, Json(serde_json::to_value(&shield).unwrap())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3441,6 +3409,47 @@ mod tests {
         let body = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
         assert!(!String::from_utf8_lossy(&body).contains("server_private_key"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dns_sync_failure_does_not_commit_config_revision() {
+        let (app, ctx, dir) = test_router(true);
+        let (admin_token, rev_before) = {
+            let mut g = ctx.state.write().await;
+            g.apply_kernel = true;
+            (
+                g.auth.create_api_token("adm", "admin").1,
+                g.config_store.current_revision(),
+            )
+        };
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dns-shield/block")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"domain":"failed-sync.example"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let guard = ctx.state.read().await;
+        assert_eq!(guard.config_store.current_revision(), rev_before);
+        assert!(
+            !guard
+                .config_store
+                .current()
+                .dns_shield
+                .custom_blocked_domains
+                .iter()
+                .any(|d| d == "failed-sync.example")
+        );
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
