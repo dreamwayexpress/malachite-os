@@ -579,8 +579,32 @@ add rule inet malachite_defense prerouting_drop ip saddr @throttled_ips limit ra
 }
 
 fn flush_conntrack_for_ip(ip_str: &str) {
-    let _ = Command::new("conntrack").args(["-D", "-s", ip_str]).output();
-    let _ = Command::new("conntrack").args(["-D", "-d", ip_str]).output();
+    for flag in ["-s", "-d"] {
+        match Command::new("conntrack").args(["-D", flag, ip_str]).output() {
+            Ok(out) => {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.contains("0 flow entries have been deleted") {
+                        tracing::warn!(
+                            "conntrack -D {} {} failed (status {:?}): {}",
+                            flag,
+                            ip_str,
+                            out.status.code(),
+                            stderr.trim()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to run conntrack -D {} {} (already-offloaded flows may persist until expiry): {}",
+                    flag,
+                    ip_str,
+                    e
+                );
+            }
+        }
+    }
 }
 
 fn format_defense_element(ip_str: &str, ttl_secs: Option<u64>) -> String {

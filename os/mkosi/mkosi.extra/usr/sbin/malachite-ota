@@ -310,6 +310,14 @@ cmd_rollback() {
     fi
     local base
     base="$(basename "${other_entry}")"
+    # If the standby entry was previously marked bad (0 tries remaining, e.g. *+0-*.conf),
+    # reset its boot-counting filename to +3-0 so systemd-boot will attempt booting it again.
+    if [[ "${base}" == *+0-*.conf || "${base}" == *+0.conf ]]; then
+        local reset_base="malachite-slot-${TARGET_SLOT}+3-0.conf"
+        local reset_path="${esp_dir}/loader/entries/${reset_base}"
+        mv "${other_entry}" "${reset_path}"
+        base="${reset_base}"
+    fi
     if ! bootctl set-default "${base}"; then
         echo "Error: bootctl set-default '${base}' failed during rollback." >&2
         exit 1

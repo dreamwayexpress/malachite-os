@@ -51,17 +51,51 @@ fn unbound_control_args<'a>(subcmd: &'a [&'a str]) -> Vec<&'a str> {
     args
 }
 
-pub(crate) async fn sync_unbound_if_enabled(apply_kernel: bool, cfg: &RouterConfig) {
+pub(crate) async fn sync_unbound_if_enabled(
+    apply_kernel: bool,
+    cfg: &RouterConfig,
+) -> Result<(), String> {
     if !apply_kernel {
-        return;
+        return Ok(());
     }
     let text = compile_unbound_overrides(cfg);
     // Write inside /var/lib/malachite (writable even on immutable dm-verity rootfs)
-    let _ = tokio::fs::write("/var/lib/malachite/unbound-overrides.conf", &text).await;
-    let _ = tokio::fs::create_dir_all("/etc/unbound/unbound.conf.d").await;
-    let _ = tokio::fs::write("/etc/unbound/unbound.conf.d/malachite-overrides.conf", &text).await;
+    tokio::fs::create_dir_all("/var/lib/malachite")
+        .await
+        .map_err(|e| format!("Failed to create /var/lib/malachite: {}", e))?;
+    let tmp_path = "/var/lib/malachite/.unbound-overrides.conf.tmp";
+    let dst_path = "/var/lib/malachite/unbound-overrides.conf";
+    tokio::fs::write(tmp_path, &text)
+        .await
+        .map_err(|e| format!("Failed to write {}: {}", tmp_path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(
+            tmp_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .await;
+    }
+    tokio::fs::rename(tmp_path, dst_path)
+        .await
+        .map_err(|e| format!("Failed to replace {}: {}", dst_path, e))?;
+    if tokio::fs::create_dir_all("/etc/unbound/unbound.conf.d").await.is_ok() {
+        let _ = tokio::fs::write("/etc/unbound/unbound.conf.d/malachite-overrides.conf", &text).await;
+    }
     let args = unbound_control_args(&["reload"]);
-    let _ = Command::new("unbound-control").args(&args).output().await;
+    let out = Command::new("unbound-control")
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke unbound-control reload: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "unbound-control reload failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn read_ap_ctl_token(cfg: &RouterConfig) -> Option<String> {
@@ -508,7 +542,9 @@ pub async fn upsert_dns_override(
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
-    sync_unbound_if_enabled(apply_kernel, &cfg_clone).await;
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     ok(json!({ "ok": true, "overrides": overrides }))
 }
 
@@ -532,7 +568,9 @@ pub async fn delete_dns_override(
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
-    sync_unbound_if_enabled(apply_kernel, &cfg_clone).await;
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     ok(json!({ "ok": true, "overrides": overrides }))
 }
 
@@ -557,7 +595,9 @@ pub async fn remove_dns_block(
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
-    sync_unbound_if_enabled(apply_kernel, &cfg_clone).await;
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     ok(json!({ "ok": true, "dns_shield": shield }))
 }
 
@@ -584,7 +624,9 @@ pub async fn add_dns_allow(
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
-    sync_unbound_if_enabled(apply_kernel, &cfg_clone).await;
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     ok(json!({ "ok": true, "dns_shield": shield }))
 }
 
@@ -609,7 +651,9 @@ pub async fn remove_dns_allow(
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
-    sync_unbound_if_enabled(apply_kernel, &cfg_clone).await;
+    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cfg_clone).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     ok(json!({ "ok": true, "dns_shield": shield }))
 }
 

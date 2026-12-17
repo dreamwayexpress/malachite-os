@@ -1117,26 +1117,44 @@ async fn auth_login(
     // Set Secure cookie flag strictly from the real TLS connection state (never X-Forwarded-Proto).
     let is_https = peer_tls.map(|t| t.0 .0).unwrap_or(false);
 
-    let mut guard = ctx.state.write().await;
-    if let Err(retry_after) = guard.auth.check_rate_limit(&client_key) {
-        guard.store.record_audit(
-            &req.username,
-            "auth_rate_limited",
-            &client_key,
-            &format!("Locked out for {}s", retry_after),
-        );
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            HeaderMap::new(),
-            Json(serde_json::json!({
-                "ok": false,
-                "error": format!("Too many failed login attempts. Try again in {}s.", retry_after),
-                "retry_after_secs": retry_after
-            })),
-        );
-    }
+    let (salt, expected_hash) = {
+        let mut guard = ctx.state.write().await;
+        if let Err(retry_after) = guard.auth.check_rate_limit(&client_key) {
+            guard.store.record_audit(
+                &req.username,
+                "auth_rate_limited",
+                &client_key,
+                &format!("Locked out for {}s", retry_after),
+            );
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                HeaderMap::new(),
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Too many failed login attempts. Try again in {}s.", retry_after),
+                    "retry_after_secs": retry_after
+                })),
+            );
+        }
+        guard.auth.password_material()
+    };
 
-    if req.username == "admin" && guard.auth.verify_admin_password(&req.password) {
+    let valid = if req.username == "admin" {
+        let cand_pw = req.password.clone();
+        let salt_bg = salt.clone();
+        let hash_bg = expected_hash.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::auth::verify_password_hash(&cand_pw, &salt_bg, &hash_bg)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut guard = ctx.state.write().await;
+    let password_unchanged = guard.auth.password_material().1 == expected_hash;
+    if valid && password_unchanged {
         guard.auth.clear_login_failures(&client_key);
         let (token, expires_at) = guard.auth.issue_session_token(&req.username);
         let must_change_password = guard.auth.must_change_password();
@@ -1212,11 +1230,38 @@ async fn change_admin_password(
     Json(req): Json<ChangePasswordReq>,
 ) -> impl IntoResponse {
     let secure_flag = if peer_tls.map(|t| t.0 .0).unwrap_or(false) { "; Secure" } else { "" };
+    if req.new_password.len() < 12 {
+        return (
+            StatusCode::BAD_REQUEST,
+            HeaderMap::new(),
+            Json(serde_json::json!({ "ok": false, "error": "New password must be at least 12 characters" })),
+        );
+    }
+    let (old_salt, old_hash) = {
+        let guard = ctx.state.read().await;
+        guard.auth.password_material()
+    };
+    let cur_pw = req.current_password.clone();
+    let new_pw = req.new_password.clone();
+    let old_hash_cmp = old_hash.clone();
+    let hashed = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        if !crate::auth::verify_password_hash(&cur_pw, &old_salt, &old_hash_cmp) {
+            return Err("Current password is incorrect".into());
+        }
+        Ok(crate::auth::hash_new_password(&new_pw))
+    })
+    .await
+    .map_err(|e| format!("Password hashing task failed: {}", e))
+    .and_then(|res| res);
+
     let mut guard = ctx.state.write().await;
-    match guard
-        .auth
-        .change_admin_password(&req.current_password, &req.new_password)
-    {
+    let rotate_res = match hashed {
+        Ok((new_salt, new_hash)) => guard
+            .auth
+            .apply_rotated_password(&old_hash, new_salt, new_hash),
+        Err(e) => Err(e),
+    };
+    match rotate_res {
         Ok(()) => {
             guard.store.record_audit(
                 "admin",
@@ -1806,7 +1851,13 @@ async fn update_dns_shield(
             }
         }
     };
-    crate::features_api::sync_unbound_if_enabled(sync_ctx.0, &sync_ctx.1).await;
+    if let Err(e) = crate::features_api::sync_unbound_if_enabled(sync_ctx.0, &sync_ctx.1).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     (StatusCode::OK, Json(serde_json::to_value(dns).unwrap())).into_response()
 }
 
@@ -1848,7 +1899,13 @@ async fn add_dns_block(
             guard.config_store.current().dns_shield.clone(),
         )
     };
-    crate::features_api::sync_unbound_if_enabled(apply_kernel, &cfg_snapshot).await;
+    if let Err(e) = crate::features_api::sync_unbound_if_enabled(apply_kernel, &cfg_snapshot).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     (StatusCode::OK, Json(serde_json::to_value(&shield).unwrap())).into_response()
 }
 
@@ -2480,6 +2537,15 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
                 first
             ));
         }
+        if matches!(first, "include" | "monitor" | "export" | "import")
+            || stmt
+                .split(|c: char| c.is_whitespace() || c == '{' || c == '}')
+                .any(|tok| tok == "include")
+        {
+            return Err(
+                "Refused by Anti-Lockout Guard: external file/stream statements ('include', 'import', 'export', 'monitor') are not allowed in AI snippets".into(),
+            );
+        }
         let padded = format!(" {} ", stmt);
         if matches!(first, "add" | "insert")
             && (padded.contains(" rule inet malachite input ") || padded.contains(" inet malachite input "))
@@ -2993,6 +3059,9 @@ mod tests {
     fn anti_lockout_guard_blocks_bypasses_and_allows_safe_rules() {
         assert!(check_nft_anti_lockout("flush  table inet malachite").is_err());
         assert!(check_nft_anti_lockout("destroy table inet malachite").is_err());
+        assert!(check_nft_anti_lockout("include \"/etc/nftables.conf\"").is_err());
+        assert!(check_nft_anti_lockout("table inet malachite { include \"/tmp/bad.nft\" }").is_err());
+        assert!(check_nft_anti_lockout("import ruleset json").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input drop").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input iifname \"br-lan\" drop").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input drop comment \"saddr\"").is_err());

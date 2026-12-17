@@ -30,7 +30,4 @@ for _ in $(seq 1 30); do
 done
 
 echo "Malachite OS boot healthcheck failed (TLS API, inet malachite nftables, or br-lan missing)" >&2
-if [[ -x "${BLESS_BIN}" ]]; then
-    "${BLESS_BIN}" bad || true
-fi
 exit 1

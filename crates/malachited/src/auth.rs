@@ -278,9 +278,13 @@ impl AuthManager {
         (salt, hash, true, Vec::new(), HashMap::new())
     }
 
+    /// Return a cloned `(salt, hash)` pair so password verification can run outside the state lock.
+    pub fn password_material(&self) -> (String, String) {
+        (self.admin_salt.clone(), self.admin_password_hash.clone())
+    }
+
     pub fn verify_admin_password(&self, candidate: &str) -> bool {
-        let computed = stretch_password(candidate, &self.admin_salt);
-        constant_time_eq(computed.as_bytes(), self.admin_password_hash.as_bytes())
+        verify_password_hash(candidate, &self.admin_salt, &self.admin_password_hash)
     }
 
     pub fn change_admin_password(&mut self, current: &str, new_pw: &str) -> Result<(), String> {
@@ -290,10 +294,24 @@ impl AuthManager {
         if !self.verify_admin_password(current) {
             return Err("Current password is incorrect".into());
         }
-        let mut salt_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt_bytes);
-        let new_salt = hex::encode(salt_bytes);
-        let new_hash = stretch_password(new_pw, &new_salt);
+        let expected_old_hash = self.admin_password_hash.clone();
+        let (new_salt, new_hash) = hash_new_password(new_pw);
+        self.apply_rotated_password(&expected_old_hash, new_salt, new_hash)
+    }
+
+    /// Commit a pre-hashed password rotation after async `spawn_blocking` stretching.
+    pub fn apply_rotated_password(
+        &mut self,
+        expected_old_hash: &str,
+        new_salt: String,
+        new_hash: String,
+    ) -> Result<(), String> {
+        if !constant_time_eq(
+            expected_old_hash.as_bytes(),
+            self.admin_password_hash.as_bytes(),
+        ) {
+            return Err("Admin password was changed concurrently; retry".into());
+        }
 
         self.admin_salt = new_salt;
         self.admin_password_hash = new_hash;
@@ -540,6 +558,21 @@ fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     hex::encode(h.finalize())
+}
+
+/// Verify a password against `(salt, expected_hash)` outside any state lock.
+pub fn verify_password_hash(candidate: &str, salt: &str, expected_hash: &str) -> bool {
+    let computed = stretch_password(candidate, salt);
+    constant_time_eq(computed.as_bytes(), expected_hash.as_bytes())
+}
+
+/// Generate a fresh random salt and 20,000-round stretched password hash.
+pub fn hash_new_password(password: &str) -> (String, String) {
+    let mut salt_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt_bytes);
+    let salt = hex::encode(salt_bytes);
+    let hash = stretch_password(password, &salt);
+    (salt, hash)
 }
 
 fn stretch_password(password: &str, salt: &str) -> String {

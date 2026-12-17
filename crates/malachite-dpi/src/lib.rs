@@ -359,27 +359,38 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
     if data.len() < 43 || data[0] != 0x16 || data[5] != 0x01 {
         return None;
     }
+    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let rec_end = 5usize.checked_add(rec_len)?;
+    if rec_end > data.len() || rec_len < 38 {
+        return None;
+    }
+    let hs_len = ((data[6] as usize) << 16) | ((data[7] as usize) << 8) | (data[8] as usize);
+    let ch_end = 9usize.checked_add(hs_len)?;
+    if ch_end > rec_end || hs_len < 34 {
+        return None;
+    }
+
     let mut pos = 9; // Record header (5) + Handshake header (4)
     let client_version = u16::from_be_bytes([data[pos], data[pos + 1]]);
     pos += 2 + 32; // version + random
 
-    if pos >= data.len() {
+    if pos >= ch_end {
         return None;
     }
     let session_id_len = data[pos] as usize;
-    pos += 1 + session_id_len;
-    if pos + 2 > data.len() {
+    pos = pos.checked_add(1)?.checked_add(session_id_len)?;
+    if pos.checked_add(2)? > ch_end {
         return None;
     }
 
     let cipher_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
     pos += 2;
-    if pos + cipher_len > data.len() {
+    let cipher_end = pos.checked_add(cipher_len)?;
+    if cipher_end > ch_end {
         return None;
     }
 
     let mut ciphers = Vec::new();
-    let cipher_end = pos + cipher_len;
     while pos + 2 <= cipher_end {
         let c = u16::from_be_bytes([data[pos], data[pos + 1]]);
         if !is_grease(c) {
@@ -387,12 +398,16 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
         }
         pos += 2;
     }
+    pos = cipher_end;
 
-    if pos >= data.len() {
+    if pos >= ch_end {
         return None;
     }
     let comp_len = data[pos] as usize;
-    pos += 1 + comp_len;
+    pos = pos.checked_add(1)?.checked_add(comp_len)?;
+    if pos > ch_end {
+        return None;
+    }
 
     let mut sni: Option<String> = None;
     let mut alpn: Option<String> = None;
@@ -400,22 +415,23 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
     let mut extensions = Vec::new();
     let mut sig_algs: Vec<u16> = Vec::new();
 
-    if pos + 2 <= data.len() {
+    if pos + 2 <= ch_end {
         let ext_total_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
         pos += 2;
-        if pos + ext_total_len > data.len() {
+        let ext_end = pos.checked_add(ext_total_len)?;
+        if ext_end > ch_end {
             return None;
         }
-        let ext_end = pos + ext_total_len;
 
         while pos + 4 <= ext_end {
             let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
             let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
             pos += 4;
-            if pos + ext_len > ext_end {
+            let next_pos = pos.checked_add(ext_len)?;
+            if next_pos > ext_end {
                 return None;
             }
-            let ext_data = &data[pos..pos + ext_len];
+            let ext_data = &data[pos..next_pos];
 
             if !is_grease(ext_type) {
                 extensions.push(ext_type);
@@ -928,5 +944,20 @@ mod tests {
         // Truncated ClientHello extensions must return None instead of hashing partial bytes
         let truncated = &rec[..rec.len() - 6];
         assert!(parse_tls_client_hello(truncated).is_none());
+
+        // Hostile compression length pushing past handshake end must return None
+        let mut bad_comp = rec.clone();
+        bad_comp[9 + 34 + 1 + 2 + 4] = 250; // comp_len = 250
+        assert!(parse_tls_client_hello(&bad_comp).is_none());
+
+        // Inflated handshake length exceeding record length must return None
+        let mut bad_hs = rec.clone();
+        bad_hs[8] = bad_hs[8].saturating_add(20);
+        assert!(parse_tls_client_hello(&bad_hs).is_none());
+
+        // Inflated record length exceeding buffer length must return None
+        let mut bad_rec = rec.clone();
+        bad_rec[4] = bad_rec[4].saturating_add(20);
+        assert!(parse_tls_client_hello(&bad_rec).is_none());
     }
 }

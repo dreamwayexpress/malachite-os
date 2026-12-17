@@ -503,20 +503,30 @@ impl RuntimeState {
                     "DNS Shield Blocklist".to_string()
                 };
                 if !self.ai_sinkholed_domains.iter().any(|(_, d, _)| d == q) {
-                    self.ai_sinkholed_domains.push_front((Utc::now(), q.clone(), reason.clone()));
-                    while self.ai_sinkholed_domains.len() > 64 {
-                        self.ai_sinkholed_domains.pop_back();
-                    }
-                    self.store.record_audit("malachite-ml", "dns_sinkhole", q, &reason);
+                    let mut synced = true;
                     if self.apply_kernel {
-                        let all_domains: Vec<String> = self
+                        let mut all_domains: Vec<String> = self
                             .ai_sinkholed_domains
                             .iter()
                             .map(|(_, d, _)| d.clone())
                             .collect();
+                        all_domains.insert(0, q.clone());
+                        all_domains.truncate(64);
                         if let Err(err) = crate::dataplane::sync_dga_sinkhole_unbound(q, &all_domains) {
-                            tracing::warn!("DGA Unbound sinkhole sync warning for {}: {}", q, err);
+                            tracing::warn!(
+                                "DGA Unbound sinkhole sync failed for {} (will retry on next query): {}",
+                                q,
+                                err
+                            );
+                            synced = false;
                         }
+                    }
+                    if synced {
+                        self.ai_sinkholed_domains.push_front((Utc::now(), q.clone(), reason.clone()));
+                        while self.ai_sinkholed_domains.len() > 64 {
+                            self.ai_sinkholed_domains.pop_back();
+                        }
+                        self.store.record_audit("malachite-ml", "dns_sinkhole", q, &reason);
                     }
                 }
             }
