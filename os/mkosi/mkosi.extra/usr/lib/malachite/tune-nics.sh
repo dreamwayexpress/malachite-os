@@ -192,7 +192,8 @@ RouteMetric=100
 EOF
             ;;
     esac
-    echo "${WAN1_IFACE}" > /run/malachite-wan1-iface
+    echo "${EFFECTIVE_WAN1}" > /run/malachite-wan1-iface
+    echo "${WAN1_IFACE}" > /run/malachite-wan1-parent
     echo "[malachite-nic-tune] WAN1 -> ${EFFECTIVE_WAN1} (parent=${WAN1_IFACE}, mode=${WAN1_MODE})"
 fi
 

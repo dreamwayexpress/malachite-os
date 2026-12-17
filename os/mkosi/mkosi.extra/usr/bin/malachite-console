@@ -67,9 +67,8 @@ require_admin_auth() {
         return 1
     fi
 
-    if python3 - "$auth_file" "$pw" <<'PY' 2>/dev/null
+    if printf '%s' "$pw" | python3 -c '
 import hashlib, hmac, json, sys
-
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         state = json.load(f)
@@ -77,15 +76,14 @@ try:
     stored_hash = state["password_hash"]
     if not isinstance(salt, str) or not isinstance(stored_hash, str):
         sys.exit(1)
+    pw_val = sys.stdin.read()
 except Exception:
     sys.exit(1)
-
-buf = f"{salt}:{sys.argv[2]}".encode("utf-8")
+buf = f"{salt}:{pw_val}".encode("utf-8")
 for _ in range(20000):
     buf = hashlib.sha256(buf).digest()
-computed = buf.hex()
-sys.exit(0 if hmac.compare_digest(computed, stored_hash) else 1)
-PY
+sys.exit(0 if hmac.compare_digest(buf.hex(), stored_hash) else 1)
+' "$auth_file" 2>/dev/null
     then
         return 0
     fi
@@ -105,7 +103,7 @@ while true; do
     echo "   6) A/B system slot status (malachite-ota status)"
     echo "   7) Download / update Suricata 7 IDS rules (malachite-suricata-update) [admin]"
     echo "   8) Optional On-Box Local AI setup (malachite-ai-pull) [admin]"
-    echo "   9) View active nftables ruleset"
+    echo "   9) View active nftables ruleset [admin]"
     echo "  10) Drop to root bash shell [admin]"
     echo "  11) Reboot appliance [admin]"
     echo "  12) Poweroff appliance [admin]"
@@ -150,6 +148,7 @@ while true; do
             read -rp "Press Enter..." _
             ;;
         9)
+            require_admin_auth || continue
             nft list ruleset || true
             read -rp "Press Enter..." _
             ;;

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PREREQ=""
+prereqs() {
+    echo "$PREREQ"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules squashfs dm_mod dm_verity overlay loop
+if [ -x /usr/sbin/veritysetup ]; then
+    copy_exec /usr/sbin/veritysetup /sbin || true
+fi
+if [ -x /sbin/dmsetup ]; then
+    copy_exec /sbin/dmsetup /sbin || true
+fi

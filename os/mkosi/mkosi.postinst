@@ -54,7 +54,11 @@ chmod +x "${BUILDROOT}/usr/lib/malachite/tune-nics.sh" \
     "${BUILDROOT}/usr/sbin/malachite-suricata-update" \
     "${BUILDROOT}/usr/sbin/malachite-ai-pull" \
     "${BUILDROOT}/usr/sbin/malachite-ssh-keys" \
-    "${BUILDROOT}/usr/sbin/malachite-silicom-unbypass" || true
+    "${BUILDROOT}/usr/sbin/malachite-silicom-unbypass" \
+    "${BUILDROOT}/etc/initramfs-tools/hooks/malachite-verity" || true
+
+# Regenerate initramfs with squashfs + dm-verity modules/hooks inside image rootfs
+chroot "${BUILDROOT}" update-initramfs -u || true
 
 # Strip build-time SSH host keys so first boot generates unique persistent keys in /var/lib/malachite/ssh
 rm -f "${BUILDROOT}/etc/ssh/ssh_host_"* || true

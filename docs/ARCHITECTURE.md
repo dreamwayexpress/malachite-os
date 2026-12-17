@@ -60,21 +60,22 @@ flowchart TB
 
 ## 2. Immutable A/B Appliance OS (`os/mkosi/`)
 
-MalachiteRouter boots from a **read-only, cryptographically verified SquashFS/erofs root filesystem** built from minimal Debian via `mkosi` and partitioned with `systemd-repart`:
+MalachiteRouter boots from a **read-only, cryptographically verified SquashFS root filesystem** built from minimal Debian via `mkosi` and partitioned with `systemd-repart` (with `squashfs` + `dm_verity` initramfs support):
 
 | Partition | Format | Mount | Purpose |
 | :--- | :--- | :--- | :--- |
-| `ESP` | FAT32 (512 MB) | `/efi` | Unified Kernel Images (UKIs) + `systemd-boot` |
-| `root-a` / `root-b` | SquashFS + `dm-verity` (2 GB each) | `/` (read-only) | Atomic A/B OS slots for zero-downtime upgrades & instant rollback |
-| `verity-a` / `verity-b` | `dm-verity` hash trees | — | Runtime block-level integrity verification |
-| `malachite-state` | ext4/btrfs (remaining disk, optional LUKS2+TPM2) | `/var/lib/malachite` | Transactional config DB, ML device baselines, DPI telemetry, TLS certs |
+| `ESP` | FAT32 (`512 MB`) | `/efi` | `systemd-boot` entries + kernel/initrd images |
+| `malachite-root-a` | SquashFS + `dm-verity` (`768M–1536M`) | `/` (read-only) | Active immutable root slot verified at boot |
+| `malachite-verity-a` | `dm-verity` hash tree (`64M–128M`) | — | Runtime block-level integrity verification for Slot A |
+| `malachite-root-b` / `verity-b` | Empty standby (`768M–1536M` / `64M–128M`) | — | Standby A/B slot populated and `dm-verity`-formatted on OTA by `malachite-ota` |
+| `malachite-var` | Plain `ext4` (min `512M`, grows to disk) | `/var` | Transactional config DB, ML device baselines, DPI telemetry, TLS certs (TPM2 PCR-lock masked on unsigned builds; LUKS2+TPM2 is optional operator hardening) |
 
 ### Upgrade & Rollback Safety
-1. New OS images stream into the inactive slot (`root-b`).
-2. `malachite-ota` verifies OpenSSL SHA-256 detached signatures (and optional signed roothash manifests) before staging Slot B.
-3. `systemd-boot` sets `boot-tries=3` on the new UKI entry.
+1. New OS images stream into the inactive slot (`malachite-root-b`) and `malachite-ota` computes/verifies the `dm-verity` Merkle tree on `malachite-verity-b`.
+2. `malachite-ota` verifies OpenSSL SHA-256 detached signatures (covering squashfs, kernel, and initrd, plus optional signed roothash manifests) before staging Slot B.
+3. `systemd-boot` sets `boot-tries=3` on the new Slot B boot entry.
 4. On boot, `malachite-healthcheck.service` (`/usr/lib/malachite/healthcheck.sh`) verifies HTTPS 200 on `:8443/api/health`, `nft list table inet malachite`, and `br-lan` link presence.
-5. If the health check fails 3 times, the bootloader automatically falls back to `root-a`.
+5. If the health check fails 3 times, the bootloader automatically falls back to `malachite-root-a`.
 
 ---
 
@@ -117,7 +118,7 @@ Runs 100% locally in-process inside `malachited` with millisecond latency and <1
   - Protected management/admin allowlist ensures the router **never locks out the administrator**.
   - Configurable autonomy policy (`observe_only`, `assisted`, `autonomous`):
     1. `0.40 – 0.64`: **Observe** (log + UI badge + incident correlation)
-    2. `0.65 – 0.79`: **Throttle** (XDP/TC token-bucket rate limit with TTL)
+    2. `0.65 – 0.79`: **Throttle** (`nftables` `inet malachite_defense` `throttled_ips` `limit rate over 25/second` with `meta mark 0x4d4c` flowtable bypass)
     3. `0.80 – 0.91`: **Quarantine** (block lateral LAN-to-LAN traffic from the compromised endpoint)
     4. `0.92 – 1.00`: **XDP Hard Drop** (edge drop for malicious external IP or active C2 flow, with TTL auto-expiry)
 

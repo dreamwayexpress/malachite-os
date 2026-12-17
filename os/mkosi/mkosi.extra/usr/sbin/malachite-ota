@@ -20,9 +20,9 @@ require_root() {
     fi
 }
 
-verify_signature_and_roothash_policy() {
+verify_artifact_signature() {
     local artifact="$1"
-    local candidate_sig="${SIG_FILE:-${artifact}.sig}"
+    local candidate_sig="${2:-${artifact}.sig}"
 
     if [[ -f "${OTA_PUBKEY}" ]]; then
         if [[ -f "${candidate_sig}" ]]; then
@@ -41,13 +41,18 @@ verify_signature_and_roothash_policy() {
         fi
     else
         if [[ "${ALLOW_UNSIGNED}" -eq 1 || "${FORCE_UNSIGNED}" -eq 1 ]]; then
-            echo "WARNING: proceeding with unsigned OTA install (no ${OTA_PUBKEY} configured)." >&2
+            echo "WARNING: proceeding with unsigned OTA install on ${artifact} (no ${OTA_PUBKEY} configured)." >&2
         else
             echo "Error: ${OTA_PUBKEY} not present; unsigned OTA installs are refused by default." >&2
             echo "       Provide a signing public key or explicitly pass --allow-unsigned." >&2
             exit 1
         fi
     fi
+}
+
+verify_signature_and_roothash_policy() {
+    local artifact="$1"
+    verify_artifact_signature "${artifact}" "${SIG_FILE:-${artifact}.sig}"
 
     # Resolve expected roothash from flag or signed manifest if available
     local rh_manifest="${ROOTHASH_FILE:-${artifact}.roothash}"
@@ -139,9 +144,22 @@ install_slot_files() {
     fi
 
     echo "==> Flashing rootfs image to Slot ${TARGET_SLOT^^} (${target_root_part})..."
-    local src_size src_sha dst_sha
-    src_size="$(stat -c %s "${squash_src}")"
-    src_sha="$(sha256sum "${squash_src}" | awk '{print $1}')"
+    local src_size target_size src_sha dst_sha
+    if [[ -b "${squash_src}" ]]; then
+        src_size="$(blockdev --getsize64 "${squash_src}")"
+    else
+        src_size="$(stat -c %s "${squash_src}")"
+    fi
+    if [[ "${src_size}" -le 0 ]]; then
+        echo "Error: invalid zero-byte source rootfs size for '${squash_src}'." >&2
+        exit 1
+    fi
+    target_size="$(blockdev --getsize64 "${target_root_part}")"
+    if [[ "${target_size}" -lt "${src_size}" ]]; then
+        echo "Error: target slot ${target_root_part} (${target_size} B) is smaller than source (${src_size} B)." >&2
+        exit 1
+    fi
+    src_sha="$(head -c "${src_size}" "${squash_src}" | sha256sum | awk '{print $1}')"
     dd if="${squash_src}" of="${target_root_part}" bs=4M status=progress conv=fsync
     dst_sha="$(head -c "${src_size}" "${target_root_part}" | sha256sum | awk '{print $1}')"
     if [[ "${src_sha}" != "${dst_sha}" ]]; then
@@ -262,6 +280,8 @@ cmd_install() {
         install_slot_files "${src_root}" "${vml}" "${initrd}"
     elif [[ ${#positional[@]} -eq 3 ]]; then
         verify_signature_and_roothash_policy "${positional[0]}"
+        verify_artifact_signature "${positional[1]}"
+        verify_artifact_signature "${positional[2]}"
         install_slot_files "${positional[0]}" "${positional[1]}" "${positional[2]}"
     else
         echo "Usage: malachite-ota install [--sig <file.sig>] [--expected-roothash <hex>] [--allow-unsigned] <malachite-os.raw>" >&2

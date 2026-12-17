@@ -5,7 +5,7 @@
 <h1 align="center">Malachite OS (<a href="https://malachiteos.com">malachiteos.com</a>)</h1>
 
 <p align="center">
-  <strong>The AI-native, x86_64 Linux next-generation firewall &amp; router distribution</strong> — pairing a line-rate <strong>Aya eBPF/XDP + <code>nftables</code> flowtable</strong> dataplane and <strong>live JA4/DGA Deep Packet Inspection</strong> with <strong>local adaptive ML automated defense</strong>, <strong>1-click WireGuard QR / CAKE SQM / AI DNS Shield</strong>, and an <strong>immutable A/B <code>dm-verity</code> Debian appliance OS</strong>.
+  <strong>The AI-native, x86_64 Linux next-generation firewall &amp; router distribution</strong> — pairing a line-rate <strong>C/libbpf eBPF/XDP + <code>nftables</code> flowtable</strong> dataplane and <strong>live JA4/DGA Deep Packet Inspection</strong> with <strong>local adaptive ML automated defense</strong>, <strong>1-click WireGuard QR / CAKE SQM / AI DNS Shield</strong>, and an <strong>immutable A/B <code>dm-verity</code> Debian appliance OS</strong>.
 </p>
 
 ---

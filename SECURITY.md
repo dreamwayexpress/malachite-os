@@ -70,7 +70,7 @@ Name the crate or path, for example:
 - `crates/malachite-config` (`nftables`, `tc qdisc cake`, WireGuard, `systemd-networkd` compilers, `commit-confirm`)
 - `crates/malachite-ml` / `crates/malachite-ai`
 - `crates/malachite-qos`, `crates/malachite-common`
-- `os/mkosi/` (A/B image, `dm-verity`, `malachite-ota`, `systemd-bless-boot`)
+- `os/mkosi/` (A/B image, `dm-verity` Slot A / OTA-formatted Slot B, `malachite-ota`, `systemd-bless-boot`)
 - `web/` (React + TypeScript UI)
 - Drop-in module manifests under `/var/lib/malachite/modules/<module-id>/module.json`
 
@@ -186,7 +186,7 @@ Process notes:
 
 **Image and packaging (`os/mkosi/`)**
 
-- Build-time configuration of the immutable A/B layout, `systemd-repart` partitioning, UKI/`systemd-boot` entries, `dm-verity` root hashes, and the `malachite-state` partition mounted at `/var/lib/malachite`.
+- Build-time configuration of the immutable A/B layout, `systemd-repart` partitioning, `systemd-boot` entries, `dm-verity` root hashes, and the `malachite-var` partition mounted at `/var`.
 - Upgrade and rollback logic, including `boot-tries=3` and `malachite-healthcheck.service` verification of `malachited` startup, `nftables` load, and LAN/WAN link state.
 
 **Modules and add-ons**
@@ -245,16 +245,16 @@ This section documents the security properties the code actually provides, so th
 
 ### 6.4 Image and state model (`os/mkosi/`)
 
-- The root filesystem is read-only SquashFS with `dm-verity` in A/B slots; the only writable persistent area is `/var/lib/malachite`, which holds the config DB, ML baselines, DPI telemetry, TLS material, and drop-in module manifests.
-- Optional LUKS2 and TPM2 support applies to `malachite-state`. An unencrypted deployment should be assumed to leak `session.key`, `admin.auth`, and `tls/key.pem` on physical disk capture.
-- Upgrades stream to the inactive slot with `boot-tries=3`; `malachite-ota` enforces OpenSSL SHA-256 detached signature (and optional signed roothash manifest) verification before staging (`--allow-unsigned` required only when no signing key is configured). On boot, `malachite-healthcheck.service` (`/usr/lib/malachite/healthcheck.sh`) verifies HTTPS `200` on `:8443/api/health`, `nft list table inet malachite`, and `br-lan` link presence; three consecutive failures fall back to the previous slot. Privileged `tty1` `malachite-console` operations require verifying the admin password against `/var/lib/malachite/admin.auth`.
+- Slot A (`malachite-root-a`) ships as a read-only SquashFS + `dm-verity` filesystem; Slot B (`malachite-root-b` / `malachite-verity-b`) is provisioned as an empty standby partition populated and `dm-verity`-formatted on OTA upgrades. The writable persistent state lives on plain `ext4` (`malachite-var` mounted at `/var`, containing `/var/lib/malachite`).
+- TPM2 PCR-lock units are masked on unsigned builds; encrypting `/var` (`malachite-var`) with LUKS2 + TPM2 is optional operator hardening rather than enabled by default, so an unencrypted deployment leaks `session.key`, `admin.auth`, and `tls/key.pem` on physical disk capture.
+- Upgrades stream to the inactive slot with `boot-tries=3`; `malachite-ota` enforces OpenSSL SHA-256 detached signature verification across squashfs, kernel, and initrd (plus optional signed roothash manifest verification) before staging (`--allow-unsigned` required only when no signing key is configured). On boot, `malachite-healthcheck.service` (`/usr/lib/malachite/healthcheck.sh`) verifies HTTPS `200` on `:8443/api/health`, `nft list table inet malachite`, and `br-lan` link presence; three consecutive failures fall back to the previous slot. Privileged `tty1` `malachite-console` operations require verifying the admin password against `/var/lib/malachite/admin.auth`.
 
 ### 6.5 Operator hardening checklist
 
 - **Keep `:8443` off untrusted WAN interfaces.** Bootstrap `nftables.conf` and `sshd` bind/allow management only on `br-lan` and `mgmt0`; preserve those interface rules in custom firewall edits.
 - **Rotate initial credentials and install trusted TLS certs.** Replace the bootstrap password (`initial-admin-password.txt`) immediately (`must_change_password` blocks other API routes until rotated) and upload a CA-signed PEM certificate for production appliances.
 - **Disable unused optional modules.** Keep `display-telemetry` (`br-lan`/`127.0.0.1:8088`, authenticated when `enforce_auth` is enabled), `wireless-ap`, and `local-llm` (`8081`) disabled unless explicitly required.
-- **Encrypt persistent state & sign OTA updates.** Enable LUKS2 + TPM2 on `malachite-state` (`/var/lib/malachite`) and provision `/etc/malachite/ota-signing-pub.pem` for physical deployments.
+- **Encrypt persistent state & sign OTA updates.** Optionally encrypt `malachite-var` (`/var`) with LUKS2 + TPM2 and provision `/etc/malachite/ota-signing-pub.pem` for physical deployments.
 
 ### 6.6 Pre-release status
 
