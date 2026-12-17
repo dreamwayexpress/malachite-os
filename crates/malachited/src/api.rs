@@ -3418,6 +3418,7 @@ mod tests {
         let (admin_token, rev_before) = {
             let mut g = ctx.state.write().await;
             g.apply_kernel = true;
+            g.unbound_control_bin = Some(dir.join("missing-unbound-control"));
             (
                 g.auth.create_api_token("adm", "admin").1,
                 g.config_store.current_revision(),
@@ -3449,6 +3450,8 @@ mod tests {
                 .iter()
                 .any(|d| d == "failed-sync.example")
         );
+        let overrides_txt = std::fs::read_to_string(dir.join("unbound-overrides.conf")).unwrap();
+        assert!(!overrides_txt.contains("failed-sync.example"));
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

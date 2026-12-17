@@ -51,29 +51,35 @@ fn unbound_control_args<'a>(subcmd: &'a [&'a str]) -> Vec<&'a str> {
     args
 }
 
-async fn write_unbound_overrides_files(text: &str) -> Result<(), String> {
-    // Write inside /var/lib/malachite (writable even on immutable dm-verity rootfs)
-    tokio::fs::create_dir_all("/var/lib/malachite")
+static DNS_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn write_unbound_overrides_files(
+    state_dir: &std::path::Path,
+    text: &str,
+) -> Result<(), String> {
+    tokio::fs::create_dir_all(state_dir)
         .await
-        .map_err(|e| format!("Failed to create /var/lib/malachite: {}", e))?;
-    let tmp_path = "/var/lib/malachite/.unbound-overrides.conf.tmp";
-    let dst_path = "/var/lib/malachite/unbound-overrides.conf";
-    tokio::fs::write(tmp_path, text)
+        .map_err(|e| format!("Failed to create {}: {}", state_dir.display(), e))?;
+    let tmp_path = state_dir.join(".unbound-overrides.conf.tmp");
+    let dst_path = state_dir.join("unbound-overrides.conf");
+    tokio::fs::write(&tmp_path, text)
         .await
-        .map_err(|e| format!("Failed to write {}: {}", tmp_path, e))?;
+        .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = tokio::fs::set_permissions(
-            tmp_path,
+            &tmp_path,
             std::fs::Permissions::from_mode(0o644),
         )
         .await;
     }
-    tokio::fs::rename(tmp_path, dst_path)
+    tokio::fs::rename(&tmp_path, &dst_path)
         .await
-        .map_err(|e| format!("Failed to replace {}: {}", dst_path, e))?;
-    if tokio::fs::create_dir_all("/etc/unbound/unbound.conf.d").await.is_ok() {
+        .map_err(|e| format!("Failed to replace {}: {}", dst_path.display(), e))?;
+    if state_dir == std::path::Path::new("/var/lib/malachite")
+        && tokio::fs::create_dir_all("/etc/unbound/unbound.conf.d").await.is_ok()
+    {
         let _ = tokio::fs::write("/etc/unbound/unbound.conf.d/malachite-overrides.conf", text).await;
     }
     Ok(())
@@ -81,6 +87,8 @@ async fn write_unbound_overrides_files(text: &str) -> Result<(), String> {
 
 pub(crate) async fn sync_unbound_if_enabled(
     apply_kernel: bool,
+    state_dir: &std::path::Path,
+    unbound_control_bin: Option<&std::path::Path>,
     cfg: &RouterConfig,
     rollback_cfg: Option<&RouterConfig>,
 ) -> Result<(), String> {
@@ -88,22 +96,25 @@ pub(crate) async fn sync_unbound_if_enabled(
         return Ok(());
     }
     let text = compile_unbound_overrides(cfg);
-    write_unbound_overrides_files(&text).await?;
+    write_unbound_overrides_files(state_dir, &text).await?;
     let args = unbound_control_args(&["reload"]);
-    let out = match Command::new("unbound-control").args(&args).output().await {
+    let bin = unbound_control_bin
+        .map(|p| p.as_os_str())
+        .unwrap_or_else(|| std::ffi::OsStr::new("unbound-control"));
+    let out = match Command::new(bin).args(&args).output().await {
         Ok(o) => o,
         Err(e) => {
             if let Some(prev) = rollback_cfg {
                 let prev_text = compile_unbound_overrides(prev);
-                let _ = write_unbound_overrides_files(&prev_text).await;
+                let _ = write_unbound_overrides_files(state_dir, &prev_text).await;
             }
-            return Err(format!("Failed to invoke unbound-control reload: {}", e));
+            return Err(format!("Failed to invoke {}: {}", bin.to_string_lossy(), e));
         }
     };
     if !out.status.success() {
         if let Some(prev) = rollback_cfg {
             let prev_text = compile_unbound_overrides(prev);
-            let _ = write_unbound_overrides_files(&prev_text).await;
+            let _ = write_unbound_overrides_files(state_dir, &prev_text).await;
         }
         return Err(format!(
             "unbound-control reload failed: {}",
@@ -131,7 +142,8 @@ where
     F: FnMut(&mut RouterConfig) -> bool,
     D: FnOnce(u64) -> String,
 {
-    let (apply_kernel, prev_cfg, cand, prev_digest) = {
+    let _dns_guard = DNS_SYNC_LOCK.lock().await;
+    let (apply_kernel, state_dir, uc_bin, prev_cfg, cand, prev_digest) = {
         let guard = ctx.state.read().await;
         let prev_cfg = guard.config_store.current().clone();
         let mut cand = prev_cfg.clone();
@@ -143,23 +155,40 @@ where
         }
         (
             guard.apply_kernel,
+            guard.state_dir.clone(),
+            guard.unbound_control_bin.clone(),
             prev_cfg.clone(),
             cand,
             dns_policy_digest(&prev_cfg),
         )
     };
 
-    if let Err(e) = sync_unbound_if_enabled(apply_kernel, &cand, Some(&prev_cfg)).await {
+    if let Err(e) = sync_unbound_if_enabled(
+        apply_kernel,
+        &state_dir,
+        uc_bin.as_deref(),
+        &cand,
+        Some(&prev_cfg),
+    )
+    .await
+    {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
 
-    let conflict_resync = {
+    let post_failure: (StatusCode, String, bool, std::path::PathBuf, Option<std::path::PathBuf>, RouterConfig) = {
         let mut guard = ctx.state.write().await;
         let cur_cfg = guard.config_store.current().clone();
         if dns_policy_digest(&cur_cfg) != prev_digest {
-            Some((guard.apply_kernel, cur_cfg))
+            (
+                StatusCode::CONFLICT,
+                "Concurrent DNS configuration change detected; retry".into(),
+                guard.apply_kernel,
+                guard.state_dir.clone(),
+                guard.unbound_control_bin.clone(),
+                cur_cfg,
+            )
         } else {
-            let mut final_cand = cur_cfg;
+            let mut final_cand = cur_cfg.clone();
             let _ = mutate(&mut final_cand);
             match guard.config_store.commit(final_cand, author, &commit_msg, None) {
                 Ok((rev, _)) => {
@@ -168,24 +197,36 @@ where
                     guard.store.record_audit(author, audit_action, audit_target, &details);
                     return Ok((rev, guard.config_store.current().clone()));
                 }
-                Err(e) => {
-                    let prev = guard.config_store.current().clone();
-                    let ak = guard.apply_kernel;
-                    drop(guard);
-                    let _ = sync_unbound_if_enabled(ak, &prev, None).await;
-                    return Err((StatusCode::BAD_REQUEST, e.to_string()));
-                }
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                    guard.apply_kernel,
+                    guard.state_dir.clone(),
+                    guard.unbound_control_bin.clone(),
+                    cur_cfg,
+                ),
             }
         }
     };
 
-    if let Some((ak, cur_cfg)) = conflict_resync {
-        let _ = sync_unbound_if_enabled(ak, &cur_cfg, None).await;
+    let (code, err_msg, ak, sd, bin, rollback_target) = post_failure;
+    if let Err(resync_err) =
+        sync_unbound_if_enabled(ak, &sd, bin.as_deref(), &rollback_target, None).await
+    {
+        tracing::error!(
+            "Failed to restore Unbound to active policy after '{}': {}",
+            err_msg,
+            resync_err
+        );
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "{}; failed to restore Unbound to active policy: {}",
+                err_msg, resync_err
+            ),
+        ));
     }
-    Err((
-        StatusCode::CONFLICT,
-        "Concurrent DNS configuration change detected; retry".into(),
-    ))
+    Err((code, err_msg))
 }
 
 fn read_ap_ctl_token(cfg: &RouterConfig) -> Option<String> {

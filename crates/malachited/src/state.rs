@@ -99,6 +99,8 @@ pub struct RuntimeState {
     pub display_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     /// Explicit CLI `--display-listen` override, if configured.
     pub display_listen_override: Option<std::net::SocketAddr>,
+    /// Optional test override for the `unbound-control` binary path.
+    pub unbound_control_bin: Option<std::path::PathBuf>,
     /// Unconfirmed AI nftables change awaiting operator confirmation (auto-reverts after 60s).
     pub pending_nft_revert: Option<PendingNftRevert>,
     /// Candidate revision rolled back on startup, cleared from SQLite once startup kernel apply succeeds.
@@ -340,6 +342,7 @@ impl RuntimeState {
             tls,
             display_shutdown: None,
             display_listen_override: None,
+            unbound_control_bin: None,
             pending_nft_revert: None,
             startup_rolled_back_rev,
             recent_flows: VecDeque::with_capacity(200),
