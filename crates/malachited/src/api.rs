@@ -1438,10 +1438,14 @@ async fn rollback_config(State(ctx): State<AppContext>) -> impl IntoResponse {
                 .record_audit("admin", "config_rollback", &format!("rev#{}", rev), "Rolled back configuration & kernel ruleset");
             (StatusCode::OK, Json(serde_json::json!({ "rolled_back_to": rev })))
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        ),
+        Err(e) => {
+            let status = if e.contains("previous revision") || e.contains("NoPreviousRevision") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({ "error": e })))
+        }
     }
 }
 
@@ -1773,30 +1777,37 @@ async fn update_dns_shield(
     State(ctx): State<AppContext>,
     Json(dns): Json<DnsShieldConfig>,
 ) -> impl IntoResponse {
-    let mut guard = ctx.state.write().await;
-    let mut cand = guard.config_store.current().clone();
-    cand.dns_shield = dns.clone();
-    match guard
-        .config_store
-        .commit(cand, "admin", "Updated DNS Shield & AI DGA Sinkhole policy", None)
-    {
-        Ok((rev, _)) => {
-            if let Some(latest) = guard.config_store.history().first() {
-                let _ = guard.store.save_config_revision(latest);
+    let sync_ctx = {
+        let mut guard = ctx.state.write().await;
+        let mut cand = guard.config_store.current().clone();
+        cand.dns_shield = dns.clone();
+        match guard
+            .config_store
+            .commit(cand, "admin", "Updated DNS Shield & AI DGA Sinkhole policy", None)
+        {
+            Ok((rev, _)) => {
+                if let Some(latest) = guard.config_store.history().first() {
+                    let _ = guard.store.save_config_revision(latest);
+                }
+                guard.store.record_audit(
+                    "admin",
+                    "update_dns_shield",
+                    &dns.upstream_dot,
+                    &format!("enabled={} ai_dga_sinkhole={} (rev #{})", dns.enabled, dns.auto_sinkhole_ai_dga, rev),
+                );
+                (guard.apply_kernel, guard.config_store.current().clone())
             }
-            guard.store.record_audit(
-                "admin",
-                "update_dns_shield",
-                &dns.upstream_dot,
-                &format!("enabled={} ai_dga_sinkhole={} (rev #{})", dns.enabled, dns.auto_sinkhole_ai_dga, rev),
-            );
-            (StatusCode::OK, Json(serde_json::to_value(dns).unwrap()))
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        ),
-    }
+    };
+    crate::features_api::sync_unbound_if_enabled(sync_ctx.0, &sync_ctx.1).await;
+    (StatusCode::OK, Json(serde_json::to_value(dns).unwrap())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1809,25 +1820,36 @@ async fn add_dns_block(
     Json(req): Json<AddDnsBlockReq>,
 ) -> impl IntoResponse {
     let domain = req.domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let mut guard = ctx.state.write().await;
-    let mut cand = guard.config_store.current().clone();
-    if !domain.is_empty() && !cand.dns_shield.custom_blocked_domains.contains(&domain) {
-        cand.dns_shield.custom_blocked_domains.insert(0, domain.clone());
-        // ConfigStore::validate enforces RFC1035 syntax and the 4096-entry cap.
-        if let Err(e) = guard
-            .config_store
-            .commit(cand, "admin", &format!("DNS Shield blocked '{}'", domain), None)
-        {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() })));
+    let (apply_kernel, cfg_snapshot, shield) = {
+        let mut guard = ctx.state.write().await;
+        let mut cand = guard.config_store.current().clone();
+        let mut changed = false;
+        if !domain.is_empty() && !cand.dns_shield.custom_blocked_domains.contains(&domain) {
+            cand.dns_shield.custom_blocked_domains.insert(0, domain.clone());
+            // ConfigStore::validate enforces RFC1035 syntax and the 4096-entry cap.
+            if let Err(e) = guard
+                .config_store
+                .commit(cand, "admin", &format!("DNS Shield blocked '{}'", domain), None)
+            {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() })))
+                    .into_response();
+            }
+            if let Some(latest) = guard.config_store.history().first() {
+                let _ = guard.store.save_config_revision(latest);
+            }
+            guard
+                .store
+                .record_audit("admin", "dns_shield_block", &domain, "Added to custom DNS sinkhole");
+            changed = true;
         }
-        if let Some(latest) = guard.config_store.history().first() {
-            let _ = guard.store.save_config_revision(latest);
-        }
-        guard
-            .store
-            .record_audit("admin", "dns_shield_block", &domain, "Added to custom DNS sinkhole");
-    }
-    (StatusCode::OK, Json(serde_json::to_value(&guard.config_store.current().dns_shield).unwrap()))
+        (
+            changed && guard.apply_kernel,
+            guard.config_store.current().clone(),
+            guard.config_store.current().dns_shield.clone(),
+        )
+    };
+    crate::features_api::sync_unbound_if_enabled(apply_kernel, &cfg_snapshot).await;
+    (StatusCode::OK, Json(serde_json::to_value(&shield).unwrap())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2299,6 +2321,68 @@ struct NftSnippetReq {
     snippet: String,
 }
 
+fn validate_specific_non_mgmt_saddr(tok: &str, is_v6: bool) -> Result<(), String> {
+    let clean = tok.trim().trim_matches(|c| c == '{' || c == '}' || c == ',');
+    if clean.is_empty() || clean == "__q__" {
+        return Err("Refused by Anti-Lockout Guard: invalid source address in input drop rule".into());
+    }
+    let (ip_str, prefix_opt) = match clean.split_once('/') {
+        Some((ip, p)) => (ip, Some(p)),
+        None => (clean, None),
+    };
+    if !is_v6 {
+        let addr: std::net::Ipv4Addr = ip_str
+            .parse()
+            .map_err(|_| format!("Refused by Anti-Lockout Guard: invalid IPv4 saddr '{}'", clean))?;
+        let prefix: u8 = match prefix_opt {
+            Some(p) => p
+                .parse()
+                .ok()
+                .filter(|&n: &u8| n <= 32)
+                .ok_or_else(|| format!("Refused by Anti-Lockout Guard: invalid IPv4 CIDR '{}'", clean))?,
+            None => 32,
+        };
+        if prefix < 24 {
+            return Err(format!(
+                "Refused by Anti-Lockout Guard: overly broad IPv4 saddr '{}' (requires >= /24)",
+                clean
+            ));
+        }
+        let mask: u32 = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+        let net = u32::from(addr) & mask;
+        let is_unspec = (net & 0xff00_0000) == 0;
+        let is_loopback = (net & 0xff00_0000) == u32::from(std::net::Ipv4Addr::new(127, 0, 0, 0));
+        let is_lan = (net & 0xffff_ff00) == u32::from(std::net::Ipv4Addr::new(192, 168, 1, 0));
+        let is_oob = (net & 0xffff_ff00) == u32::from(std::net::Ipv4Addr::new(192, 168, 99, 0));
+        let is_wg = (net & 0xffff_ff00) == u32::from(std::net::Ipv4Addr::new(10, 66, 0, 0));
+        if is_unspec || is_loopback || is_lan || is_oob || is_wg {
+            return Err(format!(
+                "Refused by Anti-Lockout Guard: saddr '{}' overlaps protected management subnet",
+                clean
+            ));
+        }
+    } else {
+        let addr: std::net::Ipv6Addr = ip_str
+            .parse()
+            .map_err(|_| format!("Refused by Anti-Lockout Guard: invalid IPv6 saddr '{}'", clean))?;
+        let prefix: u8 = match prefix_opt {
+            Some(p) => p
+                .parse()
+                .ok()
+                .filter(|&n: &u8| n <= 128)
+                .ok_or_else(|| format!("Refused by Anti-Lockout Guard: invalid IPv6 CIDR '{}'", clean))?,
+            None => 128,
+        };
+        if prefix < 48 || addr.is_unspecified() || addr.is_loopback() {
+            return Err(format!(
+                "Refused by Anti-Lockout Guard: overly broad or loopback IPv6 saddr '{}'",
+                clean
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
     if snippet.trim().is_empty() {
         return Err("Empty nftables snippet".into());
@@ -2307,20 +2391,24 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
         return Err("Refused by Anti-Lockout Guard: snippet exceeds 16 KiB".into());
     }
 
-    // Extract double-quoted literals (replaced with "__q__" in the token stream) and strip `# ...`
-    // comments outside quotes so comment text cannot spoof `saddr`/`iifname` qualifiers.
+    // Extract double-quoted literals (replaced with "__q__" in the token stream), strip `# ...`
+    // comments outside quotes, and join backslash line continuations (`\\\n`, `\\\r\n`).
     let mut extracted_quoted: Vec<String> = Vec::new();
     let mut unquoted = String::with_capacity(snippet.len());
     let mut in_quote = false;
     let mut in_comment = false;
     let mut quote_buf = String::new();
+    let chars: Vec<char> = snippet.chars().collect();
+    let mut i = 0;
 
-    for ch in snippet.chars() {
+    while i < chars.len() {
+        let ch = chars[i];
         if in_comment {
             if ch == '\n' {
                 in_comment = false;
                 unquoted.push('\n');
             }
+            i += 1;
             continue;
         }
         if in_quote {
@@ -2332,7 +2420,22 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
             } else {
                 quote_buf.push(ch);
             }
-        } else if ch == '"' {
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                unquoted.push(' ');
+                i += 2;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                unquoted.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+        if ch == '"' {
             in_quote = true;
         } else if ch == '#' {
             in_comment = true;
@@ -2341,6 +2444,7 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
                 unquoted.push(lc);
             }
         }
+        i += 1;
     }
 
     let mut collapsed = String::with_capacity(unquoted.len());
@@ -2381,21 +2485,67 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
             && (padded.contains(" rule inet malachite input ") || padded.contains(" inet malachite input "))
             && (padded.contains(" drop ") || padded.contains(" reject "))
         {
-            let has_saddr = padded.contains(" ip saddr ") || padded.contains(" ip6 saddr ");
-            if !has_saddr {
-                return Err("Refused by Anti-Lockout Guard: unqualified drop/reject in the management input chain".into());
-            }
             if padded.contains(" iifname ") {
-                let touches_mgmt_quoted = extracted_quoted.iter().any(|q| MGMT_IFACES.contains(&q.as_str()));
-                let touches_mgmt_unquoted = MGMT_IFACES.iter().any(|m| {
+                let bad_quoted = extracted_quoted.iter().any(|q| {
+                    q.contains('*')
+                        || q.contains('?')
+                        || MGMT_IFACES.iter().any(|m| q == *m || q.starts_with(m) || m.starts_with(q.as_str()))
+                });
+                let words: Vec<&str> = stmt.split_whitespace().collect();
+                let bad_unquoted = words.windows(2).any(|w| {
+                    w[0] == "iifname" && {
+                        let tok = w[1].trim_matches(|c| c == '{' || c == '}' || c == ',');
+                        tok.contains('*')
+                            || tok.contains('?')
+                            || MGMT_IFACES.iter().any(|m| tok == *m || tok.starts_with(m))
+                    }
+                }) || MGMT_IFACES.iter().any(|m| {
                     padded.contains(&format!(" {} ", m))
                         || padded.contains(&format!(" {} }}", m))
                         || padded.contains(&format!("{{ {} ", m))
                         || padded.contains(&format!("{},", m))
                 });
-                if touches_mgmt_quoted || touches_mgmt_unquoted {
-                    return Err("Refused by Anti-Lockout Guard: management interface drop/reject is forbidden in input chain".into());
+                if bad_quoted || bad_unquoted {
+                    return Err("Refused by Anti-Lockout Guard: wildcard or management interface drop/reject is forbidden in input chain".into());
                 }
+            }
+
+            if padded.contains(" saddr != ") {
+                return Err("Refused by Anti-Lockout Guard: negated saddr drop/reject is forbidden in input chain".into());
+            }
+
+            let words: Vec<&str> = stmt.split_whitespace().collect();
+            let mut found_valid_saddr = false;
+            let mut idx = 0;
+            while idx + 2 < words.len() {
+                if (words[idx] == "ip" || words[idx] == "ip6") && words[idx + 1] == "saddr" {
+                    let is_v6 = words[idx] == "ip6";
+                    if words[idx + 2] == "{" {
+                        let mut j = idx + 3;
+                        let mut count = 0usize;
+                        while j < words.len() && words[j] != "}" {
+                            let item = words[j].trim_end_matches(',');
+                            if !item.is_empty() {
+                                validate_specific_non_mgmt_saddr(item, is_v6)?;
+                                count += 1;
+                            }
+                            j += 1;
+                        }
+                        if count == 0 || j >= words.len() {
+                            return Err("Refused by Anti-Lockout Guard: malformed saddr set in input drop rule".into());
+                        }
+                        found_valid_saddr = true;
+                        idx = j + 1;
+                        continue;
+                    } else {
+                        validate_specific_non_mgmt_saddr(words[idx + 2], is_v6)?;
+                        found_valid_saddr = true;
+                    }
+                }
+                idx += 1;
+            }
+            if !found_valid_saddr {
+                return Err("Refused by Anti-Lockout Guard: unqualified or broad drop/reject in the management input chain".into());
             }
         }
     }
@@ -2847,6 +2997,12 @@ mod tests {
         assert!(check_nft_anti_lockout("add rule inet malachite input iifname \"br-lan\" drop").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input drop comment \"saddr\"").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input drop # ip saddr 1.2.3.4").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input iifname \"br-lan\" \\\ndrop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input iifname \"br-lan*\" ip saddr 198.51.100.1 drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input ip saddr 0.0.0.0/0 drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input ip6 saddr ::/0 drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input ip saddr 192.168.1.0/24 drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input ip saddr != 198.51.100.1 drop").is_err());
         assert!(check_nft_anti_lockout("chain input { type filter hook input priority 0; policy drop; }").is_err());
         assert!(check_nft_anti_lockout(
             "add rule inet malachite input iifname \"wan0\" ip saddr 198.51.100.10 drop"

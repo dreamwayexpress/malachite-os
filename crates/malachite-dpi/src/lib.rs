@@ -403,14 +403,17 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
     if pos + 2 <= data.len() {
         let ext_total_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
         pos += 2;
-        let ext_end = usize::min(pos + ext_total_len, data.len());
+        if pos + ext_total_len > data.len() {
+            return None;
+        }
+        let ext_end = pos + ext_total_len;
 
         while pos + 4 <= ext_end {
             let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
             let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
             pos += 4;
             if pos + ext_len > ext_end {
-                break;
+                return None;
             }
             let ext_data = &data[pos..pos + ext_len];
 
@@ -525,6 +528,8 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
     };
     let ext_hash = short_sha256(&ext_c_input);
 
+    // Per FoxIO JA4 spec, ja4_a counts all non-GREASE extensions (including SNI & ALPN),
+    // while ja4_c hashes sorted extensions excluding SNI (0x0000) and ALPN (0x0010).
     let ja4 = format!(
         "t{}{}{:02}{:02}{}_{}_{}",
         ver_str,
@@ -919,5 +924,9 @@ mod tests {
         assert_eq!(q1.app_name, "QUIC v1");
         let q2 = inspect_l7_payload(17, 443, &[0xc0, 0x6b, 0x33, 0x43, 0xcf, 0x08]);
         assert_eq!(q2.app_name, "QUIC v2");
+
+        // Truncated ClientHello extensions must return None instead of hashing partial bytes
+        let truncated = &rec[..rec.len() - 6];
+        assert!(parse_tls_client_hello(truncated).is_none());
     }
 }

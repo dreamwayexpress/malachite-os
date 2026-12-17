@@ -129,7 +129,23 @@ async fn main() -> anyhow::Result<()> {
             )
         };
         let nft_res = dataplane::apply_nftables_atomic(&nft_rules);
-        info!("Startup nftables enforcement: {}", nft_res.message);
+        if nft_res.applied {
+            info!("Startup nftables enforcement: {}", nft_res.message);
+            let mut guard = state.write().await;
+            if let Some(rolled_rev) = guard.startup_rolled_back_rev.take() {
+                let _ = guard.store.delete_config_revision(rolled_rev);
+                let _ = guard.store.clear_pending_confirm();
+            }
+        } else {
+            tracing::error!("Startup nftables enforcement FAILED: {}", nft_res.message);
+            let guard = state.read().await;
+            guard.store.record_audit(
+                "system",
+                "startup_nftables_failed",
+                "nftables",
+                &nft_res.message,
+            );
+        }
         match dataplane::apply_sqm_script(&sqm_script) {
             Ok(msg) => info!("Startup CAKE SQM enforcement: {}", msg),
             Err(err) => warn!("Startup CAKE SQM skipped: {}", err),
@@ -227,8 +243,14 @@ async fn main() -> anyhow::Result<()> {
     if let Some(display_addr) = cli.display_listen.or_else(|| {
         display_enabled.then(screen::default_display_bind_addr)
     }) {
-        let stop_tx = screen::spawn_display_server(display_addr, state.clone());
-        state.write().await.display_shutdown = Some(stop_tx);
+        match screen::spawn_display_server(display_addr, state.clone()).await {
+            Ok(stop_tx) => {
+                state.write().await.display_shutdown = Some(stop_tx);
+            }
+            Err(err) => {
+                warn!("Could not bind display telemetry server on {}: {}", display_addr, err);
+            }
+        }
     }
 
     if !cli.dev_sim {

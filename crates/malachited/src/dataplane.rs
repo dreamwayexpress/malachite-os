@@ -573,8 +573,14 @@ flush chain inet malachite_defense prerouting_drop
 add rule inet malachite_defense prerouting_drop ip saddr @blocked_ips counter drop
 add rule inet malachite_defense prerouting_drop ip daddr @blocked_ips counter drop
 add rule inet malachite_defense prerouting_drop ip saddr @quarantined_ips ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+add rule inet malachite_defense prerouting_drop ip saddr @throttled_ips meta mark set 0x4d4c
 add rule inet malachite_defense prerouting_drop ip saddr @throttled_ips limit rate over 25/second burst 50 packets counter drop
 "
+}
+
+fn flush_conntrack_for_ip(ip_str: &str) {
+    let _ = Command::new("conntrack").args(["-D", "-s", ip_str]).output();
+    let _ = Command::new("conntrack").args(["-D", "-d", ip_str]).output();
 }
 
 fn format_defense_element(ip_str: &str, ttl_secs: Option<u64>) -> String {
@@ -611,6 +617,7 @@ pub fn enforce_kernel_mitigation(
     );
     let res = apply_nftables_atomic(&script);
     if res.applied {
+        flush_conntrack_for_ip(&ip_str);
         Ok(())
     } else {
         Err(res.message)
@@ -628,6 +635,7 @@ pub fn enforce_kernel_throttle(target_ip: &str, ttl_secs: u64) -> Result<(), Str
     );
     let res = apply_nftables_atomic(&script);
     if res.applied {
+        flush_conntrack_for_ip(&ip_str);
         Ok(())
     } else {
         Err(res.message)
@@ -695,6 +703,8 @@ pub fn sync_dga_sinkhole_unbound(domain: &str, all_domains: &[String]) -> Result
     let mut ctl_args: Vec<&str> = Vec::new();
     if Path::new("/var/lib/malachite/unbound.conf").exists() {
         ctl_args.extend(["-c", "/var/lib/malachite/unbound.conf"]);
+    } else if Path::new("/etc/unbound/malachite-unbound.conf").exists() {
+        ctl_args.extend(["-c", "/etc/unbound/malachite-unbound.conf"]);
     }
     ctl_args.extend(["local_zone", &zone_arg, "always_nxdomain"]);
     let out = Command::new("unbound-control")
@@ -705,6 +715,8 @@ pub fn sync_dga_sinkhole_unbound(domain: &str, all_domains: &[String]) -> Result
         let mut reload_args: Vec<&str> = Vec::new();
         if Path::new("/var/lib/malachite/unbound.conf").exists() {
             reload_args.extend(["-c", "/var/lib/malachite/unbound.conf"]);
+        } else if Path::new("/etc/unbound/malachite-unbound.conf").exists() {
+            reload_args.extend(["-c", "/etc/unbound/malachite-unbound.conf"]);
         }
         reload_args.push("reload");
         let r = Command::new("unbound-control")

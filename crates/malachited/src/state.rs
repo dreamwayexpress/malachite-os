@@ -101,6 +101,8 @@ pub struct RuntimeState {
     pub display_listen_override: Option<std::net::SocketAddr>,
     /// Unconfirmed AI nftables change awaiting operator confirmation (auto-reverts after 60s).
     pub pending_nft_revert: Option<PendingNftRevert>,
+    /// Candidate revision rolled back on startup, cleared from SQLite once startup kernel apply succeeds.
+    pub startup_rolled_back_rev: Option<u64>,
     pub recent_flows: VecDeque<FlowAssessment>,
     pub throughput_history: VecDeque<ThroughputPoint>,
     pub app_stats: HashMap<String, (String, u64, u64)>, // app -> (category, bytes, flows)
@@ -134,10 +136,15 @@ impl RuntimeState {
         // Rehydrate persisted config revisions across reboots (falling back to bootstrap defaults).
         // If an unconfirmed commit-confirm transaction was active before restart, roll it back.
         let mut saved_revs = store.load_config_revisions().unwrap_or_default();
+        let mut startup_rolled_back_rev = None;
         if let Ok(Some(pending)) = store.load_pending_confirm() {
             saved_revs.retain(|r| r.revision != pending.candidate_revision);
-            let _ = store.delete_config_revision(pending.candidate_revision);
-            let _ = store.clear_pending_confirm();
+            if !apply_kernel {
+                let _ = store.delete_config_revision(pending.candidate_revision);
+                let _ = store.clear_pending_confirm();
+            } else {
+                startup_rolled_back_rev = Some(pending.candidate_revision);
+            }
             store.record_audit(
                 "system",
                 "commit_confirm_startup_rollback",
@@ -334,6 +341,7 @@ impl RuntimeState {
             display_shutdown: None,
             display_listen_override: None,
             pending_nft_revert: None,
+            startup_rolled_back_rev,
             recent_flows: VecDeque::with_capacity(200),
             throughput_history: VecDeque::with_capacity(60),
             app_stats: HashMap::new(),
@@ -415,19 +423,25 @@ impl RuntimeState {
     }
 
     /// Roll back the latest config revision across memory, SQLite, and live kernel policy.
-    pub fn apply_rollback_and_sync(&mut self) -> Result<u64, malachite_config::ConfigError> {
+    /// When `--apply-kernel` is enabled, kernel application must succeed BEFORE popping the
+    /// candidate revision from memory and SQLite so failed rollbacks remain inspectable/recoverable.
+    pub fn apply_rollback_and_sync(&mut self) -> Result<u64, String> {
+        let hist = self.config_store.history();
+        let prev = hist
+            .get(1)
+            .cloned()
+            .ok_or_else(|| malachite_config::ConfigError::NoPreviousRevision.to_string())?;
         let popped_rev = self.config_store.current_revision();
-        let prev_rev = self.config_store.rollback()?;
+        if self.apply_kernel {
+            crate::dataplane::apply_active_config_to_kernel(&prev.config, &self.state_dir)?;
+        }
+        let prev_rev = self
+            .config_store
+            .rollback()
+            .map_err(|e| e.to_string())?;
         let _ = self.store.delete_config_revision(popped_rev);
         let _ = self.store.clear_pending_confirm();
         self.sync_engine_policy_from_config();
-        if self.apply_kernel {
-            if let Err(err) =
-                crate::dataplane::apply_active_config_to_kernel(self.config_store.current(), &self.state_dir)
-            {
-                tracing::error!("Kernel rollback re-apply failed: {}", err);
-            }
-        }
         Ok(prev_rev)
     }
 
@@ -437,7 +451,13 @@ impl RuntimeState {
         if now < pending.expires_at {
             return None;
         }
-        self.apply_rollback_and_sync().ok()
+        match self.apply_rollback_and_sync() {
+            Ok(rev) => Some(rev),
+            Err(err) => {
+                tracing::error!("Automatic commit-confirm kernel rollback failed: {}", err);
+                None
+            }
+        }
     }
 
     /// Re-apply the active config's defense policy to the ML engine without dropping the

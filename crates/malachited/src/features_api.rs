@@ -43,12 +43,15 @@ fn unbound_control_args<'a>(subcmd: &'a [&'a str]) -> Vec<&'a str> {
     if std::path::Path::new("/var/lib/malachite/unbound.conf").exists() {
         args.push("-c");
         args.push("/var/lib/malachite/unbound.conf");
+    } else if std::path::Path::new("/etc/unbound/malachite-unbound.conf").exists() {
+        args.push("-c");
+        args.push("/etc/unbound/malachite-unbound.conf");
     }
     args.extend_from_slice(subcmd);
     args
 }
 
-async fn sync_unbound_if_enabled(apply_kernel: bool, cfg: &RouterConfig) {
+pub(crate) async fn sync_unbound_if_enabled(apply_kernel: bool, cfg: &RouterConfig) {
     if !apply_kernel {
         return;
     }
@@ -1428,51 +1431,78 @@ pub async fn update_modules(
             }
         }
     }
-    let mut guard = ctx.state.write().await;
-    let mut cand = guard.config_store.current().clone();
-    cand.modules = incoming;
-    cand.restore_secrets_from(guard.config_store.current());
-    incoming = cand.modules.clone();
-    match guard
-        .config_store
-        .commit(cand, "admin", "Updated Malachite modules configuration", None)
-    {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            guard.sync_engine_policy_from_config();
-            if incoming.display_telemetry_enabled {
-                if guard.display_shutdown.is_none() {
-                    let addr = guard
+    let (rev, bind_target) = {
+        let mut guard = ctx.state.write().await;
+        let mut cand = guard.config_store.current().clone();
+        cand.modules = incoming;
+        cand.restore_secrets_from(guard.config_store.current());
+        incoming = cand.modules.clone();
+        let rev = match guard
+            .config_store
+            .commit(cand, "admin", "Updated Malachite modules configuration", None)
+        {
+            Ok((rev, _)) => rev,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let target = if incoming.display_telemetry_enabled {
+            if guard.display_shutdown.is_none() {
+                Some(
+                    guard
                         .display_listen_override
-                        .unwrap_or_else(crate::screen::default_display_bind_addr);
-                    let stop_tx = crate::screen::spawn_display_server(addr, ctx.state.clone());
-                    guard.display_shutdown = Some(stop_tx);
-                }
-            } else if let Some(stop_tx) = guard.display_shutdown.take() {
+                        .unwrap_or_else(crate::screen::default_display_bind_addr),
+                )
+            } else {
+                None
+            }
+        } else {
+            if let Some(stop_tx) = guard.display_shutdown.take() {
                 let _ = stop_tx.send(());
             }
-            guard.store.record_audit(
-                "admin",
-                "modules_update",
-                "modules",
-                &format!(
-                    "wireless_ap={} suricata={} local_llm={} display_api={} rev=#{}",
-                    incoming.wireless_ap.enabled,
-                    incoming.suricata_ids_enabled,
-                    incoming.local_llm_enabled,
-                    incoming.display_telemetry_enabled,
-                    rev
-                ),
-            );
-            let mut snap = crate::modules::list_modules(
-                Some(&guard.state_dir),
-                &guard.config_store.current().modules,
-            );
-            snap.config = guard.config_store.current().redacted().modules;
-            ok(json!({ "ok": true, "revision": rev, "modules": snap }))
+            None
+        };
+        (rev, target)
+    };
+
+    if let Some(addr) = bind_target {
+        match crate::screen::spawn_display_server(addr, ctx.state.clone()).await {
+            Ok(stop_tx) => {
+                let mut guard = ctx.state.write().await;
+                guard.display_shutdown = Some(stop_tx);
+            }
+            Err(bind_err) => {
+                let mut guard = ctx.state.write().await;
+                let _ = guard.config_store.rollback();
+                guard.sync_engine_policy_from_config();
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to bind display telemetry listener on {}: {}", addr, bind_err),
+                );
+            }
         }
-        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
+
+    let mut guard = ctx.state.write().await;
+    persist_latest(&mut guard);
+    guard.sync_engine_policy_from_config();
+    guard.store.record_audit(
+        "admin",
+        "modules_update",
+        "modules",
+        &format!(
+            "wireless_ap={} suricata={} local_llm={} display_api={} rev=#{}",
+            incoming.wireless_ap.enabled,
+            incoming.suricata_ids_enabled,
+            incoming.local_llm_enabled,
+            incoming.display_telemetry_enabled,
+            rev
+        ),
+    );
+    let mut snap = crate::modules::list_modules(
+        Some(&guard.state_dir),
+        &guard.config_store.current().modules,
+    );
+    snap.config = guard.config_store.current().redacted().modules;
+    ok(json!({ "ok": true, "revision": rev, "modules": snap }))
 }
 
 pub async fn get_ab_slots() -> impl IntoResponse {

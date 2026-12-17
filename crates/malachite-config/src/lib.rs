@@ -1495,10 +1495,12 @@ pub fn compile_nftables_for_host(cfg: &RouterConfig, live_ifaces: Option<&[Strin
             ));
         }
     }
-    out.push_str(&format!(
-        "        iifname {} udp dport 51820 accept comment \"WireGuard VPN Ingress\"\n",
-        wan_set
-    ));
+    if cfg.wireguard.enabled {
+        out.push_str(&format!(
+            "        iifname {} udp dport {} accept comment \"WireGuard VPN Ingress\"\n",
+            wan_set, cfg.wireguard.listen_port
+        ));
+    }
     out.push_str(&format!(
         "        iifname {} udp dport {{ 68, 546 }} accept comment \"WAN DHCPv4/v6 Client\"\n",
         wan_set
@@ -1512,7 +1514,7 @@ pub fn compile_nftables_for_host(cfg: &RouterConfig, live_ifaces: Option<&[Strin
     out.push_str("        type filter hook forward priority 0; policy drop;\n");
     out.push_str("        tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n");
     if flowtable_devs.is_some() {
-        out.push_str("        ip protocol { tcp, udp } ct state established flow add @fastpath\n");
+        out.push_str("        meta mark != 0x4d4c ip protocol { tcp, udp } ct state established flow add @fastpath\n");
     }
     out.push_str("        ct state established,related accept\n");
     out.push_str("        ct state invalid drop\n");
@@ -1845,6 +1847,7 @@ mod tests {
     #[test]
     fn compiles_ipv6_multiport_and_skips_missing_flowtable_ifaces() {
         let mut cfg = RouterConfig::default();
+        cfg.wireguard.listen_port = 51821;
         cfg.firewall_rules.push(FirewallRule {
             id: "r-v6".into(),
             name: "Allow Web v6".into(),
@@ -1861,6 +1864,8 @@ mod tests {
         });
         assert!(ConfigStore::validate(&cfg).is_ok());
         let nft = compile_nftables(&cfg);
+        assert!(nft.contains("udp dport 51821 accept comment \"WireGuard VPN Ingress\""));
+        assert!(nft.contains("meta mark != 0x4d4c ip protocol { tcp, udp } ct state established flow add @fastpath"));
         assert!(nft.contains("ip6 saddr fd00:1::/64 ip6 daddr 2001:db8::/32 tcp dport { 80, 443 } accept"));
 
         // When wan0 is absent from live_ifaces, flowtable must be omitted instead of failing nft -f

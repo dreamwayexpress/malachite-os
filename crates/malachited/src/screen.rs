@@ -113,10 +113,11 @@ pub fn default_display_bind_addr() -> SocketAddr {
     SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8088))
 }
 
-pub fn spawn_display_server(
+pub async fn spawn_display_server(
     addr: SocketAddr,
     state: Arc<RwLock<RuntimeState>>,
-) -> tokio::sync::oneshot::Sender<()> {
+) -> Result<tokio::sync::oneshot::Sender<()>, std::io::Error> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = DisplayCtx {
         state,
         tracker: Arc::new(Mutex::new(DisplayRateTracker::default())),
@@ -129,28 +130,21 @@ pub fn spawn_display_server(
             .route("/api/screen", get(display_handler))
             .with_state(ctx);
 
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => {
-                info!(
-                    "LAN display telemetry endpoint listening on http://{}/api/display",
-                    addr
-                );
-                if let Err(err) = axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.await;
-                    })
-                    .await
-                {
-                    warn!("Display telemetry server error: {}", err);
-                }
-            }
-            Err(err) => {
-                warn!("Could not bind display telemetry server on {}: {}", addr, err);
-            }
+        info!(
+            "LAN display telemetry endpoint listening on http://{}/api/display",
+            addr
+        );
+        if let Err(err) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+        {
+            warn!("Display telemetry server error: {}", err);
         }
     });
 
-    tx
+    Ok(tx)
 }
 
 async fn display_handler(
