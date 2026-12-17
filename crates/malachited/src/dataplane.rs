@@ -289,10 +289,10 @@ pub fn dry_run_nftables(ruleset: &str) -> NftCheckResult {
     }
 }
 
-/// Atomically compile and apply active `RouterConfig` (nftables + SQM) to the Linux kernel.
+/// Atomically compile and apply active `RouterConfig` (nftables + SQM + WireGuard) to the Linux kernel.
 pub fn apply_active_config_to_kernel(
     cfg: &malachite_config::RouterConfig,
-    _state_dir: &Path,
+    state_dir: &Path,
 ) -> Result<String, String> {
     let live = live_iface_names();
     let nft = malachite_config::compile_nftables_for_host(cfg, Some(&live));
@@ -303,6 +303,9 @@ pub fn apply_active_config_to_kernel(
     let sqm_script = malachite_config::compile_sqm_cake(&cfg.sqm);
     if let Err(err) = apply_sqm_script(&sqm_script) {
         tracing::warn!("CAKE SQM sync warning: {}", err);
+    }
+    if let Err(err) = apply_wireguard_kernel(&cfg.wireguard, state_dir) {
+        tracing::warn!("WireGuard kernel sync warning: {}", err);
     }
     Ok(nft)
 }
@@ -556,31 +559,55 @@ pub fn read_hardware_telemetry(wan: &str) -> LiveHardwareSnapshot {
     }
 }
 
-/// Immediately enforce an automated IP block or LAN quarantine in the live Linux kernel via nftables
-/// AND native eBPF/XDP (`blocked_ipv4` BPF hash map on the active WAN interface).
-/// Idempotently refreshes the 3 prerouting drop rules so repeated calls never duplicate rules.
-pub fn enforce_kernel_mitigation(target_ip: &str, quarantine: bool) -> Result<(), String> {
-    let ip_str = parse_valid_ipv4(target_ip)?.to_string();
-    if !quarantine {
-        xdp_block_ip(&ip_str, 900);
-    }
-    let set_name = if quarantine { "quarantined_ips" } else { "blocked_ips" };
-    let script = format!(
-        "\
-table inet malachite_defense {{
-    set blocked_ips {{ type ipv4_addr; flags timeout; }}
-    set quarantined_ips {{ type ipv4_addr; flags timeout; }}
-    chain prerouting_drop {{
+fn defense_table_preamble() -> &'static str {
+    "\
+table inet malachite_defense {
+    set blocked_ips { type ipv4_addr; flags timeout; }
+    set quarantined_ips { type ipv4_addr; flags timeout; }
+    set throttled_ips { type ipv4_addr; flags timeout; }
+    chain prerouting_drop {
         type filter hook prerouting priority -150; policy accept;
-    }}
-}}
+    }
+}
 flush chain inet malachite_defense prerouting_drop
 add rule inet malachite_defense prerouting_drop ip saddr @blocked_ips counter drop
 add rule inet malachite_defense prerouting_drop ip daddr @blocked_ips counter drop
-add rule inet malachite_defense prerouting_drop ip saddr @quarantined_ips ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} counter drop
-add element inet malachite_defense {} {{ {} timeout 15m }}
-",
-        set_name, ip_str
+add rule inet malachite_defense prerouting_drop ip saddr @quarantined_ips ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+add rule inet malachite_defense prerouting_drop ip saddr @throttled_ips limit rate over 25/second burst 50 packets counter drop
+"
+}
+
+fn format_defense_element(ip_str: &str, ttl_secs: Option<u64>) -> String {
+    match ttl_secs {
+        Some(0) => ip_str.to_string(),
+        Some(secs) => format!("{} timeout {}s", ip_str, secs.clamp(1, 315_360_000)),
+        None => format!("{} timeout 900s", ip_str),
+    }
+}
+
+/// Immediately enforce an automated/manual IP block or LAN quarantine in the live Linux kernel via nftables
+/// AND native eBPF/XDP (`blocked_ipv4` BPF hash map on the active WAN interface).
+pub fn enforce_kernel_mitigation(
+    target_ip: &str,
+    quarantine: bool,
+    ttl_secs: Option<u64>,
+) -> Result<(), String> {
+    let ip_str = parse_valid_ipv4(target_ip)?.to_string();
+    if !quarantine {
+        let xdp_ttl = match ttl_secs {
+            Some(0) => 0,
+            Some(s) => s.clamp(1, 315_360_000),
+            None => 900,
+        };
+        xdp_block_ip(&ip_str, xdp_ttl);
+    }
+    let set_name = if quarantine { "quarantined_ips" } else { "blocked_ips" };
+    let elem = format_defense_element(&ip_str, ttl_secs);
+    let script = format!(
+        "{}add element inet malachite_defense {} {{ {} }}\n",
+        defense_table_preamble(),
+        set_name,
+        elem
     );
     let res = apply_nftables_atomic(&script);
     if res.applied {
@@ -588,6 +615,212 @@ add element inet malachite_defense {} {{ {} timeout 15m }}
     } else {
         Err(res.message)
     }
+}
+
+/// Enforce kernel-level rate limiting (`25/sec burst 50`) for a throttled LAN/WAN IP in `inet malachite_defense`.
+pub fn enforce_kernel_throttle(target_ip: &str, ttl_secs: u64) -> Result<(), String> {
+    let ip_str = parse_valid_ipv4(target_ip)?.to_string();
+    let elem = format_defense_element(&ip_str, Some(ttl_secs));
+    let script = format!(
+        "{}add element inet malachite_defense throttled_ips {{ {} }}\n",
+        defense_table_preamble(),
+        elem
+    );
+    let res = apply_nftables_atomic(&script);
+    if res.applied {
+        Ok(())
+    } else {
+        Err(res.message)
+    }
+}
+
+/// Release a previously blocked, quarantined, or throttled IPv4 from both native XDP and `inet malachite_defense`.
+pub fn release_kernel_mitigation(target_ip: &str) -> Result<(), String> {
+    let ip_str = parse_valid_ipv4(target_ip)?.to_string();
+    xdp_unblock_ip(&ip_str);
+    for set_name in ["blocked_ips", "quarantined_ips", "throttled_ips"] {
+        let cmd = format!(
+            "delete element inet malachite_defense {} {{ {} }}\n",
+            set_name, ip_str
+        );
+        // Ignore missing-element / non-existent-table errors so removal from other sets proceeds cleanly.
+        let _ = run_command_with_stdin("nft", &["-f", "-"], &cmd);
+    }
+    Ok(())
+}
+
+/// Strictly validate an RFC 1035 domain / FQDN before writing Unbound local-zone rules.
+pub fn is_valid_fqdn(domain: &str) -> bool {
+    let d = domain.trim().trim_end_matches('.');
+    if d.is_empty() || d.len() > 253 {
+        return false;
+    }
+    d.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Atomically persist all AI DGA sinkholed domains and push `always_nxdomain` into running Unbound.
+pub fn sync_dga_sinkhole_unbound(domain: &str, all_domains: &[String]) -> Result<(), String> {
+    let dom = domain.trim().trim_end_matches('.');
+    if !is_valid_fqdn(dom) {
+        return Err(format!("Invalid DGA domain '{}'", domain));
+    }
+
+    let mut body = String::from("# Auto-generated AI DGA sinkhole zones (Malachite OS)\nserver:\n");
+    for d in all_domains {
+        let clean = d.trim().trim_end_matches('.');
+        if is_valid_fqdn(clean) {
+            body.push_str(&format!("    local-zone: \"{}.\" always_nxdomain\n", clean));
+        }
+    }
+
+    let dir = Path::new("/var/lib/malachite");
+    fs::create_dir_all(dir).map_err(|e| format!("create /var/lib/malachite failed: {}", e))?;
+    let tmp = dir.join(".unbound-dga-sinkhole.conf.tmp");
+    let final_path = dir.join("unbound-dga-sinkhole.conf");
+    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write dga sinkhole failed: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    }
+    fs::rename(&tmp, &final_path).map_err(|e| format!("rename dga sinkhole failed: {}", e))?;
+
+    let zone_arg = format!("{}.", dom);
+    let mut ctl_args: Vec<&str> = Vec::new();
+    if Path::new("/var/lib/malachite/unbound.conf").exists() {
+        ctl_args.extend(["-c", "/var/lib/malachite/unbound.conf"]);
+    }
+    ctl_args.extend(["local_zone", &zone_arg, "always_nxdomain"]);
+    let out = Command::new("unbound-control")
+        .args(&ctl_args)
+        .output()
+        .map_err(|e| format!("unbound-control local_zone failed: {}", e))?;
+    if !out.status.success() {
+        let mut reload_args: Vec<&str> = Vec::new();
+        if Path::new("/var/lib/malachite/unbound.conf").exists() {
+            reload_args.extend(["-c", "/var/lib/malachite/unbound.conf"]);
+        }
+        reload_args.push("reload");
+        let r = Command::new("unbound-control")
+            .args(&reload_args)
+            .output()
+            .map_err(|e| format!("unbound-control reload failed: {}", e))?;
+        if !r.status.success() {
+            return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Apply `WireGuardConfig` directly to the Linux kernel via `ip link`, `ip addr`, and `wg syncconf`.
+pub fn apply_wireguard_kernel(
+    wg: &malachite_config::WireGuardConfig,
+    state_dir: &Path,
+) -> Result<String, String> {
+    if !is_valid_iface_name(&wg.interface) {
+        return Err(format!("Invalid WireGuard interface name '{}'", wg.interface));
+    }
+    let cidr_ok = wg
+        .address_cidr
+        .split_once('/')
+        .and_then(|(ip, prefix)| {
+            let addr = ip.parse::<std::net::IpAddr>().ok()?;
+            let bits: u8 = prefix.parse().ok()?;
+            let max_bits = if addr.is_ipv4() { 32 } else { 128 };
+            (bits <= max_bits).then_some(())
+        })
+        .is_some();
+    if !cidr_ok {
+        return Err(format!("Invalid WireGuard address CIDR '{}'", wg.address_cidr));
+    }
+    if !wg.enabled {
+        let _ = Command::new("ip")
+            .args(["link", "del", "dev", &wg.interface])
+            .output();
+        return Ok(format!("WireGuard interface '{}' disabled/removed", wg.interface));
+    }
+
+    let syncconf = malachite_config::compile_wireguard_syncconf(wg)?;
+
+    // Create device if missing (ignore "File exists")
+    let add_out = Command::new("ip")
+        .args(["link", "add", "dev", &wg.interface, "type", "wireguard"])
+        .output()
+        .map_err(|e| format!("ip link add failed: {}", e))?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        if !stderr.contains("File exists") {
+            return Err(format!("ip link add {} failed: {}", wg.interface, stderr.trim()));
+        }
+    }
+
+    let addr_out = Command::new("ip")
+        .args(["address", "replace", &wg.address_cidr, "dev", &wg.interface])
+        .output()
+        .map_err(|e| format!("ip address replace failed: {}", e))?;
+    if !addr_out.status.success() {
+        return Err(format!(
+            "ip address replace failed: {}",
+            String::from_utf8_lossy(&addr_out.stderr).trim()
+        ));
+    }
+
+    let mtu_str = wg.mtu.clamp(576, 9000).to_string();
+    let up_out = Command::new("ip")
+        .args(["link", "set", "dev", &wg.interface, "mtu", &mtu_str, "up"])
+        .output()
+        .map_err(|e| format!("ip link set up failed: {}", e))?;
+    if !up_out.status.success() {
+        return Err(format!(
+            "ip link set up failed: {}",
+            String::from_utf8_lossy(&up_out.stderr).trim()
+        ));
+    }
+
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir failed: {}", e))?;
+    let tmp_conf = state_dir.join(format!(".wg-{}.conf.tmp", wg.interface));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_conf)
+            .map_err(|e| format!("open tmp wg conf failed: {}", e))?;
+        f.write_all(syncconf.as_bytes())
+            .map_err(|e| format!("write tmp wg conf failed: {}", e))?;
+    }
+    #[cfg(not(unix))]
+    fs::write(&tmp_conf, syncconf.as_bytes())
+        .map_err(|e| format!("write tmp wg conf failed: {}", e))?;
+
+    let tmp_str = tmp_conf.to_string_lossy().into_owned();
+    let wg_out = Command::new("wg")
+        .args(["syncconf", &wg.interface, &tmp_str])
+        .output();
+    let _ = fs::remove_file(&tmp_conf);
+
+    let wg_out = wg_out.map_err(|e| format!("wg syncconf failed: {}", e))?;
+    if !wg_out.status.success() {
+        return Err(format!(
+            "wg syncconf failed: {}",
+            String::from_utf8_lossy(&wg_out.stderr).trim()
+        ));
+    }
+
+    Ok(format!(
+        "Synchronized WireGuard interface '{}' ({} peers)",
+        wg.interface,
+        wg.peers.iter().filter(|p| p.enabled).count()
+    ))
 }
 
 /// Read real live packet drop counters from the kernel `inet malachite_defense` table.
@@ -725,8 +958,13 @@ mod tests {
         assert!(parse_valid_ipv4("192.168.1.50").is_ok());
         assert!(parse_valid_ipv4("1.2.3.4 }; flush ruleset; #").is_err());
         assert!(parse_valid_ipv4("1.2.3.4\nflush ruleset").is_err());
-        assert!(enforce_kernel_mitigation("1.2.3.4 }; flush ruleset; #", false).is_err());
-        assert!(enforce_kernel_mitigation("not-an-ip", true).is_err());
+        assert!(enforce_kernel_mitigation("1.2.3.4 }; flush ruleset; #", false, Some(900)).is_err());
+        assert!(enforce_kernel_mitigation("not-an-ip", true, Some(900)).is_err());
+        assert!(enforce_kernel_throttle("not-an-ip", 600).is_err());
+        assert!(release_kernel_mitigation("not-an-ip").is_err());
+        assert!(is_valid_fqdn("bad.example.com"));
+        assert!(!is_valid_fqdn("bad domain; rm -rf /"));
+        assert!(!is_valid_fqdn("-leading-dash.com"));
 
         assert!(is_valid_iface_name("wan0.201"));
         assert!(is_valid_iface_name("eth0"));

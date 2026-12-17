@@ -862,6 +862,16 @@ pub async fn update_wireguard_settings(
     ) {
         Ok((rev, _)) => {
             persist_latest(&mut guard);
+            if guard.apply_kernel {
+                let wg = guard.config_store.current().wireguard.clone();
+                let sdir = guard.state_dir.clone();
+                if let Err(sync_err) = crate::dataplane::apply_wireguard_kernel(&wg, &sdir) {
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("WireGuard kernel sync failed: {}", sync_err),
+                    );
+                }
+            }
             guard.store.record_audit("admin", "wireguard_settings", "wg0", &format!("rev #{} rotated={}", rev, rotated));
             ok(json!({
                 "ok": true,
@@ -900,6 +910,16 @@ pub async fn update_wireguard_peer(
     {
         Ok((rev, _)) => {
             persist_latest(&mut guard);
+            if guard.apply_kernel {
+                let wg = guard.config_store.current().wireguard.clone();
+                let sdir = guard.state_dir.clone();
+                if let Err(sync_err) = crate::dataplane::apply_wireguard_kernel(&wg, &sdir) {
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("WireGuard kernel sync failed: {}", sync_err),
+                    );
+                }
+            }
             guard.store.record_audit("admin", "wireguard_peer_update", &id, &pname);
             ok(json!({ "ok": true, "revision": rev }))
         }
@@ -1210,7 +1230,7 @@ pub async fn update_system_settings(
     State(ctx): State<AppContext>,
     Json(req): Json<SystemSettingsReq>,
 ) -> impl IntoResponse {
-    let (apply_kernel, hostname, tz, ssh_keys, rev, settings) = {
+    let (apply_kernel, hostname, tz, update_keys, ssh_keys, rev, settings) = {
         let mut guard = ctx.state.write().await;
         let mut cand = guard.config_store.current().clone();
         if let Some(h) = req.hostname { cand.hostname = h.trim().to_string(); }
@@ -1218,6 +1238,7 @@ pub async fn update_system_settings(
         if let Some(ntp) = req.ntp_servers {
             cand.system_settings.ntp_servers = ntp.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
+        let update_keys = req.ssh_authorized_keys.is_some();
         if let Some(keys) = req.ssh_authorized_keys {
             cand.system_settings.ssh_authorized_keys = keys.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
@@ -1230,6 +1251,7 @@ pub async fn update_system_settings(
                     guard.apply_kernel,
                     cur.hostname.clone(),
                     cur.system_settings.timezone.clone(),
+                    update_keys,
                     cur.system_settings.ssh_authorized_keys.clone(),
                     rev,
                     cur.system_settings.clone(),
@@ -1241,18 +1263,37 @@ pub async fn update_system_settings(
     if apply_kernel {
         let _ = Command::new("hostnamectl").args(["set-hostname", "--", &hostname]).output().await;
         let _ = Command::new("timedatectl").args(["set-timezone", "--", &tz]).output().await;
-        if !ssh_keys.is_empty() {
-            let _ = tokio::fs::create_dir_all("/root/.ssh").await;
-            let body = format!("{}\n", ssh_keys.join("\n"));
-            let tmp_path = "/root/.ssh/.authorized_keys.malachite.tmp";
-            let final_path = "/root/.ssh/authorized_keys";
-            if tokio::fs::write(tmp_path, &body).await.is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o600));
+        if update_keys {
+            let ssh_dir = "/var/lib/malachite/ssh";
+            if let Err(e) = tokio::fs::create_dir_all(ssh_dir).await {
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create {}: {}", ssh_dir, e));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = std::fs::set_permissions(ssh_dir, std::fs::Permissions::from_mode(0o700)) {
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to chmod {}: {}", ssh_dir, e));
                 }
-                let _ = tokio::fs::rename(tmp_path, final_path).await;
+            }
+            let body = if ssh_keys.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", ssh_keys.join("\n"))
+            };
+            let tmp_path = "/var/lib/malachite/ssh/.authorized_keys.malachite.tmp";
+            let final_path = "/var/lib/malachite/ssh/authorized_keys";
+            if let Err(e) = tokio::fs::write(tmp_path, &body).await {
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to write {}: {}", tmp_path, e));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = std::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o600)) {
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to chmod {}: {}", tmp_path, e));
+                }
+            }
+            if let Err(e) = tokio::fs::rename(tmp_path, final_path).await {
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to install {}: {}", final_path, e));
             }
         }
     }

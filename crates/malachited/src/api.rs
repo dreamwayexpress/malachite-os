@@ -244,22 +244,38 @@ async fn quarantine_device(
         );
     };
     let ip_str = valid_ip.to_string();
-    let mut guard = ctx.state.write().await;
-    let reason = req.reason.as_deref().unwrap_or("Manual operator quarantine");
-    let m = guard.engine.apply_mitigation(
-        &ip_str,
-        DefenseAction::Quarantine,
-        reason,
-        0.90,
-        req.ttl_secs,
-        false,
-    );
-    guard.store.record_audit("admin", "quarantine_device", &ip_str, reason);
-    (StatusCode::OK, Json(serde_json::to_value(m).unwrap()))
+    let (m, apply_kernel) = {
+        let mut guard = ctx.state.write().await;
+        let reason = req.reason.as_deref().unwrap_or("Manual operator quarantine");
+        let m = guard.engine.apply_mitigation(
+            &ip_str,
+            DefenseAction::Quarantine,
+            reason,
+            0.90,
+            req.ttl_secs,
+            false,
+        );
+        guard.store.record_audit("admin", "quarantine_device", &ip_str, reason);
+        (m, guard.apply_kernel)
+    };
+    let mut val = serde_json::to_value(m).unwrap();
+    if apply_kernel {
+        let ttl_u64 = req.ttl_secs.map(|t| t.max(0) as u64);
+        match crate::dataplane::enforce_kernel_mitigation(&ip_str, true, ttl_u64) {
+            Ok(()) => {
+                val["kernel_enforced"] = serde_json::json!(true);
+            }
+            Err(err) => {
+                val["kernel_enforced"] = serde_json::json!(false);
+                val["kernel_error"] = serde_json::json!(err);
+            }
+        }
+    }
+    (StatusCode::OK, Json(val))
 }
 
 async fn release_device(State(ctx): State<AppContext>, Path(ip): Path<String>) -> Json<serde_json::Value> {
-    let should_xdp_unblock = {
+    let should_kernel_release = {
         let mut guard = ctx.state.write().await;
         guard.engine.release_device(&ip);
         if let Some(dev) = guard.engine.get_device(&ip).cloned() {
@@ -270,8 +286,8 @@ async fn release_device(State(ctx): State<AppContext>, Path(ip): Path<String>) -
             .record_audit("admin", "release_device", &ip, "Released from quarantine/throttle");
         guard.apply_kernel
     };
-    if should_xdp_unblock {
-        crate::dataplane::xdp_unblock_ip(&ip);
+    if should_kernel_release {
+        let _ = crate::dataplane::release_kernel_mitigation(&ip);
     }
     Json(serde_json::json!({ "released": ip }))
 }
@@ -306,12 +322,16 @@ async fn submit_feedback(
             &req.device_ip,
             &format!("Marked {:?} (indicator={:?})", req.verdict, req.indicator),
         );
+        let verdict_tag = match req.verdict {
+            FeedbackVerdict::Malicious => "[VERDICT:MALICIOUS]",
+            FeedbackVerdict::Benign => "[VERDICT:BENIGN]",
+        };
         let _ = guard.store.save_ai_memory(
             "operator_feedback",
             &req.device_ip,
             &format!(
-                "Operator ruled device {} indicator {:?} as {:?}. Respect this ruling in future triage.",
-                req.device_ip, req.indicator, req.verdict
+                "{} Operator ruled device {} indicator {:?} as {:?}. Respect this ruling in future triage.",
+                verdict_tag, req.device_ip, req.indicator, req.verdict
             ),
         );
         let mut ops = Vec::new();
@@ -343,9 +363,9 @@ async fn submit_feedback(
     };
     for (is_block, ip) in xdp_ops {
         if is_block {
-            crate::dataplane::xdp_block_ip(&ip, 86_400);
+            let _ = crate::dataplane::enforce_kernel_mitigation(&ip, false, Some(86_400));
         } else {
-            crate::dataplane::xdp_unblock_ip(&ip);
+            let _ = crate::dataplane::release_kernel_mitigation(&ip);
         }
     }
     Json(serde_json::json!({
@@ -1507,6 +1527,13 @@ async fn create_wireguard_peer(
             if let Some(latest) = guard.config_store.history().first() {
                 let _ = guard.store.save_config_revision(latest);
             }
+            if guard.apply_kernel {
+                let wg = guard.config_store.current().wireguard.clone();
+                let sdir = guard.state_dir.clone();
+                if let Err(err) = crate::dataplane::apply_wireguard_kernel(&wg, &sdir) {
+                    tracing::warn!("WireGuard kernel sync failed on peer add: {}", err);
+                }
+            }
             guard.store.record_audit(
                 "admin",
                 "wireguard_add_peer",
@@ -1546,6 +1573,16 @@ async fn delete_wireguard_peer(
     let _ = guard
         .config_store
         .commit(cand, "admin", &format!("Revoked WireGuard peer {}", id), None);
+    if let Some(latest) = guard.config_store.history().first() {
+        let _ = guard.store.save_config_revision(latest);
+    }
+    if guard.apply_kernel {
+        let wg = guard.config_store.current().wireguard.clone();
+        let sdir = guard.state_dir.clone();
+        if let Err(err) = crate::dataplane::apply_wireguard_kernel(&wg, &sdir) {
+            tracing::warn!("WireGuard kernel sync failed on peer revoke: {}", err);
+        }
+    }
     guard
         .store
         .record_audit("admin", "wireguard_revoke_peer", &id, "Revoked peer key");

@@ -1681,7 +1681,31 @@ tc qdisc replace dev \"${{IFB}}\" root cake bandwidth {down}mbit {diffserv} {fra
     )
 }
 
-/// Compile kernel WireGuard `wg0.conf` server configuration.
+/// Compile kernel WireGuard `wg syncconf` configuration containing the real `PrivateKey`.
+/// Never expose this output over read-only API endpoints (`compile_wireguard_server` stays redacted).
+pub fn compile_wireguard_syncconf(wg: &WireGuardConfig) -> Result<String, String> {
+    let priv_k = wg.server_private_key.trim();
+    if priv_k.is_empty() || priv_k == REDACTED_SECRET {
+        return Err("WireGuard server_private_key is missing or redacted".into());
+    }
+    if wg.listen_port == 0 {
+        return Err("WireGuard listen_port must be 1..=65535".into());
+    }
+    let mut out = format!(
+        "[Interface]\nPrivateKey = {}\nListenPort = {}\n\n",
+        priv_k, wg.listen_port
+    );
+    for p in wg.peers.iter().filter(|p| p.enabled) {
+        out.push_str(&format!(
+            "[Peer]\nPublicKey = {}\nAllowedIPs = {}\n\n",
+            p.public_key.trim(),
+            p.assigned_ip.trim()
+        ));
+    }
+    Ok(out)
+}
+
+/// Compile kernel WireGuard `wg0.conf` server configuration (secret redacted for UI display).
 pub fn compile_wireguard_server(wg: &WireGuardConfig) -> String {
     let mut out = format!(
         "# Generated atomically by Malachite OS (malachiteos.com)\n\
@@ -1782,6 +1806,29 @@ DHCPServer=yes\n\n",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiles_wireguard_syncconf_with_private_key_and_peers() {
+        let mut cfg = RouterConfig::default();
+        cfg.wireguard.peers.push(WireGuardPeer {
+            id: "wg-1".into(),
+            name: "pixel9".into(),
+            public_key: "aB3dEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFG=".into(),
+            assigned_ip: "10.66.0.2/32".into(),
+            allowed_ips: "0.0.0.0/0, ::/0".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            enabled: true,
+        });
+        let sync = compile_wireguard_syncconf(&cfg.wireguard).unwrap();
+        assert!(sync.contains("[Interface]"));
+        assert!(sync.contains(&format!("PrivateKey = {}", cfg.wireguard.server_private_key)));
+        assert!(sync.contains("ListenPort = 51820"));
+        assert!(!sync.contains("Address ="), "wg syncconf must not emit Address");
+        assert!(sync.contains("AllowedIPs = 10.66.0.2/32"));
+
+        let red = cfg.redacted();
+        assert!(compile_wireguard_syncconf(&red.wireguard).is_err());
+    }
 
     #[test]
     fn compiles_flowtable_and_rules_to_nftables() {

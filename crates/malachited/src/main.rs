@@ -79,7 +79,13 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let ebpf_loaded = cli.ebpf_obj.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let ebpf_loaded = if cli.dev_sim {
+        false
+    } else {
+        dataplane::read_native_xdp_stats()
+            .map(|s| s.active)
+            .unwrap_or(false)
+    };
     let mut capture_ifaces = cli.capture_iface.clone();
     if cli.auto_capture && capture_ifaces.is_empty() {
         capture_ifaces = dataplane::auto_select_capture_nics();
@@ -110,15 +116,16 @@ async fn main() -> anyhow::Result<()> {
         cli.dev_sim,
     )));
 
-    // On bare metal (--apply-kernel), atomically load active nftables + CAKE SQM on startup
+    // On bare metal (--apply-kernel), atomically load active nftables + CAKE SQM + WireGuard on startup
     if cli.apply_kernel {
-        let (nft_rules, sqm_script) = {
+        let (nft_rules, sqm_script, wg_cfg) = {
             let guard = state.read().await;
             let cfg = guard.config_store.current();
             let live = dataplane::live_iface_names();
             (
                 malachite_config::compile_nftables_for_host(cfg, Some(&live)),
                 malachite_config::compile_sqm_cake(&cfg.sqm),
+                cfg.wireguard.clone(),
             )
         };
         let nft_res = dataplane::apply_nftables_atomic(&nft_rules);
@@ -130,6 +137,10 @@ async fn main() -> anyhow::Result<()> {
         match dataplane::apply_qos_dscp_mangle() {
             Ok(msg) => info!("Startup QoS DSCP mangle enforcement: {}", msg),
             Err(err) => warn!("Startup QoS DSCP mangle skipped: {}", err),
+        }
+        match dataplane::apply_wireguard_kernel(&wg_cfg, &cli.state_dir) {
+            Ok(msg) => info!("Startup WireGuard enforcement: {}", msg),
+            Err(err) => warn!("Startup WireGuard skipped: {}", err),
         }
     }
 

@@ -153,6 +153,11 @@ impl RuntimeState {
             if !dev_sim {
                 // Safe production default on bare metal: ObserveOnly until operator opts into Assisted/Autonomous
                 initial.defense_policy.autonomy_mode = malachite_ml::AutonomyMode::ObserveOnly;
+                if initial.wireguard.server_private_key.is_empty() {
+                    let (priv_k, pub_k) = malachite_config::wireguard::generate_wireguard_keypair();
+                    initial.wireguard.server_private_key = priv_k;
+                    initial.wireguard.server_public_key = pub_k;
+                }
                 if let Some(detected_wan) = crate::dataplane::detected_physical_wan_iface() {
                     for iface in &mut initial.interfaces {
                         if iface.role == malachite_config::InterfaceRole::Wan && iface.name == "wan0" {
@@ -483,6 +488,16 @@ impl RuntimeState {
                         self.ai_sinkholed_domains.pop_back();
                     }
                     self.store.record_audit("malachite-ml", "dns_sinkhole", q, &reason);
+                    if self.apply_kernel {
+                        let all_domains: Vec<String> = self
+                            .ai_sinkholed_domains
+                            .iter()
+                            .map(|(_, d, _)| d.clone())
+                            .collect();
+                        if let Err(err) = crate::dataplane::sync_dga_sinkhole_unbound(q, &all_domains) {
+                            tracing::warn!("DGA Unbound sinkhole sync warning for {}: {}", q, err);
+                        }
+                    }
                 }
             }
         }
@@ -494,19 +509,22 @@ impl RuntimeState {
                 self.xdp_stats.dropped_blocklist += obs.packets;
                 self.tick_drops += obs.packets;
                 if self.apply_kernel && !malachite_ml::is_private_ip(&obs.dst_ip) {
-                    let _ = crate::dataplane::enforce_kernel_mitigation(&obs.dst_ip, false);
+                    let _ = crate::dataplane::enforce_kernel_mitigation(&obs.dst_ip, false, Some(900));
                 }
             }
             DefenseAction::Quarantine => {
                 self.xdp_stats.dropped_quarantine += obs.packets;
                 self.tick_drops += obs.packets;
                 if self.apply_kernel {
-                    let _ = crate::dataplane::enforce_kernel_mitigation(&obs.src_ip, true);
+                    let _ = crate::dataplane::enforce_kernel_mitigation(&obs.src_ip, true, Some(900));
                 }
             }
             DefenseAction::Throttle => {
                 self.xdp_stats.dropped_ratelimit += (obs.packets / 2).max(1);
                 self.tick_drops += (obs.packets / 2).max(1);
+                if self.apply_kernel {
+                    let _ = crate::dataplane::enforce_kernel_throttle(&obs.src_ip, 600);
+                }
             }
             _ => {
                 self.xdp_stats.passed_packets += obs.packets;
@@ -613,8 +631,8 @@ impl RuntimeState {
         };
         self.kernel_poll_tick = self.kernel_poll_tick.wrapping_add(1);
         if !self.dev_sim && self.kernel_poll_tick % 2 == 0 {
-            if let Some(xdp) = crate::dataplane::read_native_xdp_stats() {
-                if xdp.active {
+            match crate::dataplane::read_native_xdp_stats() {
+                Some(xdp) if xdp.active => {
                     self.ebpf_loaded = true;
                     self.dataplane_mode = format!(
                         "Native eBPF/XDP (active on {}) + nftables + CAKE + Malachite ML",
@@ -628,6 +646,9 @@ impl RuntimeState {
                     self.xdp_stats.rx_bytes = xdp.rx_bytes;
                     self.xdp_stats.passed_packets = xdp.passed_packets;
                     self.xdp_stats.dropped_blocklist = xdp.dropped_blocklist;
+                }
+                _ => {
+                    self.ebpf_loaded = false;
                 }
             }
         }

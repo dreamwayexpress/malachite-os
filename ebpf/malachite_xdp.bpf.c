@@ -105,6 +105,17 @@ int malachite_xdp_prog(struct xdp_md *ctx)
         }
     }
 
+    __u32 dst_ip = iph->daddr;
+    bv = bpf_map_lookup_elem(&blocked_ipv4, &dst_ip);
+    if (bv) {
+        __u64 now = bpf_ktime_get_ns();
+        if (bv->expires_ns == 0 || now < bv->expires_ns) {
+            __sync_fetch_and_add(&bv->drop_count, 1);
+            if (st) st->dropped_blocklist += 1;
+            return XDP_DROP;
+        }
+    }
+
     if (st) st->passed_packets += 1;
     return XDP_PASS;
 }

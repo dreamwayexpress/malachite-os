@@ -37,8 +37,10 @@ mkdir -p "${BUILDROOT}/var/lib/malachite/ssh" \
          "${BUILDROOT}/var/log/journal"
 touch "${BUILDROOT}/var/lib/malachite/unbound-blocklist.conf"
 touch "${BUILDROOT}/var/lib/malachite/unbound-overrides.conf"
+touch "${BUILDROOT}/var/lib/malachite/unbound-dga-sinkhole.conf"
 chmod 0644 "${BUILDROOT}/var/lib/malachite/unbound-blocklist.conf" \
-           "${BUILDROOT}/var/lib/malachite/unbound-overrides.conf"
+           "${BUILDROOT}/var/lib/malachite/unbound-overrides.conf" \
+           "${BUILDROOT}/var/lib/malachite/unbound-dga-sinkhole.conf"
 chmod 0700 "${BUILDROOT}/var/lib/malachite/ssh" "${BUILDROOT}/var/lib/malachite/ppp"
 
 chmod +x "${BUILDROOT}/usr/lib/malachite/tune-nics.sh" \
