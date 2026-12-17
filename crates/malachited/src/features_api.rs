@@ -101,27 +101,29 @@ pub(crate) async fn sync_unbound_if_enabled(
     let bin = unbound_control_bin
         .map(|p| p.as_os_str())
         .unwrap_or_else(|| std::ffi::OsStr::new("unbound-control"));
-    let out = match Command::new(bin).args(&args).output().await {
-        Ok(o) => o,
-        Err(e) => {
-            if let Some(prev) = rollback_cfg {
-                let prev_text = compile_unbound_overrides(prev);
-                let _ = write_unbound_overrides_files(state_dir, &prev_text).await;
-            }
-            return Err(format!("Failed to invoke {}: {}", bin.to_string_lossy(), e));
-        }
-    };
-    if !out.status.success() {
-        if let Some(prev) = rollback_cfg {
-            let prev_text = compile_unbound_overrides(prev);
-            let _ = write_unbound_overrides_files(state_dir, &prev_text).await;
-        }
-        return Err(format!(
+    let reload_err = match Command::new(bin).args(&args).output().await {
+        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) => format!(
             "unbound-control reload failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        ),
+        Err(e) => format!("Failed to invoke {}: {}", bin.to_string_lossy(), e),
+    };
+    if let Some(prev) = rollback_cfg {
+        let prev_text = compile_unbound_overrides(prev);
+        if let Err(restore_err) = write_unbound_overrides_files(state_dir, &prev_text).await {
+            tracing::error!(
+                "Failed to restore previous Unbound overrides file after '{}': {}",
+                reload_err,
+                restore_err
+            );
+            return Err(format!(
+                "{}; failed to restore previous overrides file: {}",
+                reload_err, restore_err
+            ));
+        }
     }
-    Ok(())
+    Err(reload_err)
 }
 
 fn dns_policy_digest(cfg: &RouterConfig) -> String {
