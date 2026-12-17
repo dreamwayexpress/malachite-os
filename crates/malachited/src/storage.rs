@@ -25,6 +25,13 @@ pub struct AuditEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingConfirmRecord {
+    pub previous_revision: u64,
+    pub candidate_revision: u64,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiMemoryEntry {
     pub id: i64,
     pub created_at: String,
@@ -100,6 +107,13 @@ impl StateStore {
                 kind TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 note TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_confirm (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                previous_revision INTEGER NOT NULL,
+                candidate_revision INTEGER NOT NULL,
+                expires_at TEXT NOT NULL
             );",
         )
         .expect("failed to initialize SQLite schema");
@@ -135,6 +149,78 @@ impl StateStore {
         )
         .context("failed to save config revision")?;
 
+        Ok(())
+    }
+
+    pub fn delete_config_revision(&self, revision: u64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("state store mutex poisoned: {e}"))?;
+        conn.execute(
+            "DELETE FROM config_revisions WHERE revision = ?1",
+            params![revision as i64],
+        )
+        .context("failed to delete config revision")?;
+        Ok(())
+    }
+
+    pub fn save_pending_confirm(
+        &self,
+        previous_revision: u64,
+        candidate_revision: u64,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("state store mutex poisoned: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_confirm
+                (id, previous_revision, candidate_revision, expires_at)
+             VALUES (1, ?1, ?2, ?3)",
+            params![
+                previous_revision as i64,
+                candidate_revision as i64,
+                expires_at.to_rfc3339(),
+            ],
+        )
+        .context("failed to save pending_confirm")?;
+        Ok(())
+    }
+
+    pub fn load_pending_confirm(&self) -> Result<Option<PendingConfirmRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("state store mutex poisoned: {e}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT previous_revision, candidate_revision, expires_at
+             FROM pending_confirm WHERE id = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let prev: i64 = row.get(0)?;
+            let cand: i64 = row.get(1)?;
+            let exp_str: String = row.get(2)?;
+            let expires_at = DateTime::parse_from_rfc3339(&exp_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            return Ok(Some(PendingConfirmRecord {
+                previous_revision: prev.max(0) as u64,
+                candidate_revision: cand.max(0) as u64,
+                expires_at,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn clear_pending_confirm(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("state store mutex poisoned: {e}"))?;
+        conn.execute("DELETE FROM pending_confirm WHERE id = 1", [])?;
         Ok(())
     }
 
@@ -323,6 +409,23 @@ mod tests {
         let audits = store.list_audit(10);
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].action, "quarantine");
+
+        let rev2 = ConfigRevision {
+            revision: 2,
+            timestamp: Utc::now(),
+            author: "admin".into(),
+            message: "Unconfirmed change".into(),
+            config: RouterConfig::default(),
+        };
+        store.save_config_revision(&rev2).unwrap();
+        store.save_pending_confirm(1, 2, Utc::now() + chrono::Duration::seconds(60)).unwrap();
+        let pending = store.load_pending_confirm().unwrap().unwrap();
+        assert_eq!(pending.previous_revision, 1);
+        assert_eq!(pending.candidate_revision, 2);
+        store.clear_pending_confirm().unwrap();
+        assert!(store.load_pending_confirm().unwrap().is_none());
+        store.delete_config_revision(2).unwrap();
+        assert_eq!(store.load_config_revisions().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

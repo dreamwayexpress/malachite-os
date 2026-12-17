@@ -40,6 +40,32 @@ pub struct SystemStatus {
     pub sqlite_path: String,
 }
 
+/// Return all currently present interface names from `/sys/class/net`.
+pub fn live_iface_names() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Detect real WAN interface from `/run/malachite-wan1-iface` or the default IPv4 route.
+pub fn detected_physical_wan_iface() -> Option<String> {
+    if let Ok(runtime) = fs::read_to_string("/run/malachite-wan1-iface") {
+        let trimmed = runtime.trim().to_string();
+        if !trimmed.is_empty() && is_valid_iface_name(&trimmed) {
+            return Some(trimmed);
+        }
+    }
+    default_route_iface().filter(|d| is_valid_iface_name(d))
+}
+
 pub fn default_route_iface() -> Option<String> {
     let raw = fs::read_to_string("/proc/net/route").ok()?;
     for line in raw.lines().skip(1) {
@@ -261,6 +287,24 @@ pub fn dry_run_nftables(ruleset: &str) -> NftCheckResult {
             message: format!("Failed to invoke nft: {}", e),
         },
     }
+}
+
+/// Atomically compile and apply active `RouterConfig` (nftables + SQM) to the Linux kernel.
+pub fn apply_active_config_to_kernel(
+    cfg: &malachite_config::RouterConfig,
+    _state_dir: &Path,
+) -> Result<String, String> {
+    let live = live_iface_names();
+    let nft = malachite_config::compile_nftables_for_host(cfg, Some(&live));
+    let res = apply_nftables_atomic(&nft);
+    if !res.applied {
+        return Err(res.message);
+    }
+    let sqm_script = malachite_config::compile_sqm_cake(&cfg.sqm);
+    if let Err(err) = apply_sqm_script(&sqm_script) {
+        tracing::warn!("CAKE SQM sync warning: {}", err);
+    }
+    Ok(nft)
 }
 
 /// Atomically validate (`nft -c -f -`) and apply (`nft -f -`) a ruleset via stdin (no `/tmp` files).

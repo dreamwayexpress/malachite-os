@@ -927,13 +927,27 @@ impl ConfigStore {
                     rule.id, rule.dst_zone
                 )));
             }
+            let mut src_is_v6 = None;
             if let Some(cidr) = &rule.src_cidr {
-                cidr.parse::<IpNet>()
+                let net = cidr
+                    .parse::<IpNet>()
                     .map_err(|e| ConfigError::Validation(format!("rule '{}' invalid src_cidr '{}': {}", rule.name, cidr, e)))?;
+                src_is_v6 = Some(matches!(net, IpNet::V6(_)));
             }
+            let mut dst_is_v6 = None;
             if let Some(cidr) = &rule.dst_cidr {
-                cidr.parse::<IpNet>()
+                let net = cidr
+                    .parse::<IpNet>()
                     .map_err(|e| ConfigError::Validation(format!("rule '{}' invalid dst_cidr '{}': {}", rule.name, cidr, e)))?;
+                dst_is_v6 = Some(matches!(net, IpNet::V6(_)));
+            }
+            if let (Some(sv6), Some(dv6)) = (src_is_v6, dst_is_v6) {
+                if sv6 != dv6 {
+                    return Err(ConfigError::Validation(format!(
+                        "rule '{}' mixes IPv4 and IPv6 CIDRs between src_cidr and dst_cidr",
+                        rule.name
+                    )));
+                }
             }
             if let Some(proto) = &rule.proto {
                 if !is_valid_proto(proto) {
@@ -948,6 +962,16 @@ impl ConfigStore {
                     return Err(ConfigError::Validation(format!(
                         "rule '{}' invalid dst_port '{}' (port 1-65535, range a-b, or comma list max 16 entries)",
                         rule.name, port
+                    )));
+                }
+                let port_proto_ok = matches!(
+                    rule.proto.as_deref(),
+                    Some("tcp") | Some("udp") | Some("sctp")
+                );
+                if !port_proto_ok {
+                    return Err(ConfigError::Validation(format!(
+                        "rule '{}' specifies dst_port '{}' but proto {:?} does not support L4 ports (requires tcp|udp|sctp)",
+                        rule.name, port, rule.proto
                     )));
                 }
             }
@@ -1346,12 +1370,41 @@ fn format_iface_set(ifaces: &[String]) -> String {
     }
 }
 
+fn format_nft_port_spec(port: &str) -> String {
+    let trimmed = port.trim();
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        format!("{{ {} }}", parts.join(", "))
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Compile a `RouterConfig` into an atomic, fast-path `nftables` ruleset with kernel flowtables.
 pub fn compile_nftables(cfg: &RouterConfig) -> String {
+    compile_nftables_for_host(cfg, None)
+}
+
+/// Compile a `RouterConfig` into an atomic `nftables` ruleset, optionally filtering flowtable
+/// `devices` to interfaces present in `live_ifaces` so missing default names (e.g. `wan0`) never
+/// break kernel batch load on real hardware.
+pub fn compile_nftables_for_host(cfg: &RouterConfig, live_ifaces: Option<&[String]>) -> String {
     let mut out = String::new();
     out.push_str("#!/usr/sbin/nft -f\n");
     out.push_str(&format!("# Generated atomically by Malachite OS (malachiteos.com) — {}\n", cfg.hostname));
-    out.push_str("flush ruleset\n\n");
+    out.push_str("# Scoped table replacement preserves inet malachite_defense & inet malachite_qos.\n");
+    out.push_str("table inet malachite_bootstrap {}\n");
+    out.push_str("delete table inet malachite_bootstrap\n");
+    out.push_str("table inet malachite {}\n");
+    out.push_str("delete table inet malachite\n");
+    out.push_str("table ip malachite_nat {}\n");
+    out.push_str("delete table ip malachite_nat\n");
+    out.push_str("table inet malachite_custom_qos {}\n");
+    out.push_str("delete table inet malachite_custom_qos\n\n");
     out.push_str("table inet malachite {\n");
 
     let wan_ifaces = collect_wan_ifaces(cfg);
@@ -1378,25 +1431,40 @@ pub fn compile_nftables(cfg: &RouterConfig) -> String {
     let internal_set = format_iface_set(&internal_ifaces);
 
     // Hardware/Software kernel flowtable fast-path for line-rate forwarding
-    if cfg.enable_flowtable_offload {
-        let mut devs: Vec<String> = cfg
-            .interfaces
-            .iter()
-            .filter(|i| matches!(i.role, InterfaceRole::Wan | InterfaceRole::Lan))
-            .map(|i| format!("\"{}\"", i.name))
-            .collect();
-        for w in &wan_ifaces {
-            let q = format!("\"{}\"", w);
-            if !devs.contains(&q) {
+    let flowtable_devs: Option<Vec<String>> = if cfg.enable_flowtable_offload {
+        let mut devs: Vec<String> = Vec::new();
+        let mut push_dev = |iface: &str| {
+            let q = format!("\"{}\"", iface);
+            let is_present = live_ifaces
+                .map(|present| present.iter().any(|p| p == iface))
+                .unwrap_or(true);
+            if is_present && !devs.contains(&q) {
                 devs.push(q);
             }
+        };
+        for iface in &cfg.interfaces {
+            if matches!(iface.role, InterfaceRole::Wan | InterfaceRole::Lan) {
+                push_dev(&iface.name);
+            }
         }
-        if !devs.is_empty() {
-            out.push_str("    flowtable fastpath {\n");
-            out.push_str("        hook ingress priority 0;\n");
-            out.push_str(&format!("        devices = {{ {} }};\n", devs.join(", ")));
-            out.push_str("    }\n\n");
+        for w in &wan_ifaces {
+            push_dev(w);
         }
+        let min_devs = if live_ifaces.is_some() { 2 } else { 1 };
+        if devs.len() >= min_devs {
+            Some(devs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref devs) = flowtable_devs {
+        out.push_str("    flowtable fastpath {\n");
+        out.push_str("        hook ingress priority 0;\n");
+        out.push_str(&format!("        devices = {{ {} }};\n", devs.join(", ")));
+        out.push_str("    }\n\n");
     }
 
     // Input chain (Router host protection)
@@ -1443,7 +1511,7 @@ pub fn compile_nftables(cfg: &RouterConfig) -> String {
     out.push_str("    chain forward {\n");
     out.push_str("        type filter hook forward priority 0; policy drop;\n");
     out.push_str("        tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n");
-    if cfg.enable_flowtable_offload {
+    if flowtable_devs.is_some() {
         out.push_str("        ip protocol { tcp, udp } ct state established flow add @fastpath\n");
     }
     out.push_str("        ct state established,related accept\n");
@@ -1476,14 +1544,28 @@ pub fn compile_nftables(cfg: &RouterConfig) -> String {
     for rule in cfg.firewall_rules.iter().filter(|r| r.enabled) {
         let mut line = String::from("        ");
         if let Some(src) = &rule.src_cidr {
-            line.push_str(&format!("ip saddr {} ", src));
+            let kw = match src.parse::<IpNet>() {
+                Ok(IpNet::V6(_)) => "ip6 saddr",
+                _ => "ip saddr",
+            };
+            line.push_str(&format!("{} {} ", kw, src));
         }
         if let Some(dst) = &rule.dst_cidr {
-            line.push_str(&format!("ip daddr {} ", dst));
+            let kw = match dst.parse::<IpNet>() {
+                Ok(IpNet::V6(_)) => "ip6 daddr",
+                _ => "ip daddr",
+            };
+            line.push_str(&format!("{} {} ", kw, dst));
         }
         if let Some(proto) = &rule.proto {
-            if let Some(port) = &rule.dst_port {
-                line.push_str(&format!("{} dport {} ", proto, port));
+            if proto == "any" {
+                // No protocol filter for "any"
+            } else if let Some(port) = &rule.dst_port {
+                if matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+                    line.push_str(&format!("{} dport {} ", proto, format_nft_port_spec(port)));
+                } else {
+                    line.push_str(&format!("meta l4proto {} ", proto));
+                }
             } else {
                 line.push_str(&format!("meta l4proto {} ", proto));
             }
@@ -1705,10 +1787,51 @@ mod tests {
     fn compiles_flowtable_and_rules_to_nftables() {
         let cfg = RouterConfig::default();
         let nft = compile_nftables(&cfg);
+        assert!(!nft.contains("flush ruleset"), "must use scoped table replacement, not flush ruleset");
+        assert!(nft.contains("delete table inet malachite"));
         assert!(nft.contains("flowtable fastpath"));
         assert!(nft.contains("flow add @fastpath"));
         assert!(nft.contains("Block IoT Lateral to LAN"));
         assert!(nft.contains("masquerade"));
+    }
+
+    #[test]
+    fn compiles_ipv6_multiport_and_skips_missing_flowtable_ifaces() {
+        let mut cfg = RouterConfig::default();
+        cfg.firewall_rules.push(FirewallRule {
+            id: "r-v6".into(),
+            name: "Allow Web v6".into(),
+            enabled: true,
+            src_zone: "LAN".into(),
+            dst_zone: "WAN".into(),
+            src_cidr: Some("fd00:1::/64".into()),
+            dst_cidr: Some("2001:db8::/32".into()),
+            proto: Some("tcp".into()),
+            dst_port: Some("80,443".into()),
+            action: RuleAction::Accept,
+            log: false,
+            comment: "".into(),
+        });
+        assert!(ConfigStore::validate(&cfg).is_ok());
+        let nft = compile_nftables(&cfg);
+        assert!(nft.contains("ip6 saddr fd00:1::/64 ip6 daddr 2001:db8::/32 tcp dport { 80, 443 } accept"));
+
+        // When wan0 is absent from live_ifaces, flowtable must be omitted instead of failing nft -f
+        let live = vec!["lo".to_string(), "br-lan".to_string()];
+        let nft_live = compile_nftables_for_host(&cfg, Some(&live));
+        assert!(!nft_live.contains("flowtable fastpath"));
+        assert!(!nft_live.contains("flow add @fastpath"));
+
+        // Reject icmp + dst_port and IPv4/IPv6 family mismatch
+        let mut bad_icmp = RouterConfig::default();
+        bad_icmp.firewall_rules[0].proto = Some("icmp".into());
+        bad_icmp.firewall_rules[0].dst_port = Some("80".into());
+        assert!(ConfigStore::validate(&bad_icmp).is_err());
+
+        let mut bad_mix = RouterConfig::default();
+        bad_mix.firewall_rules[0].src_cidr = Some("192.168.1.0/24".into());
+        bad_mix.firewall_rules[0].dst_cidr = Some("2001:db8::/32".into());
+        assert!(ConfigStore::validate(&bad_mix).is_err());
     }
 
     #[test]
@@ -2101,19 +2224,21 @@ pub fn compile_port_forwards_nft(cfg: &RouterConfig) -> (String, String, String)
             format!("{}:{}", pf.dst_ip, pf.dst_port)
         };
         let label = pf.name.replace('"', "'");
+        let wan_port_nft = format_nft_port_spec(&pf.wan_port);
+        let dst_port_nft = format_nft_port_spec(&pf.dst_port);
         for proto in protos {
             dnat.push_str(&format!(
                 "        iifname {} {} dport {} dnat to {} comment \"PF: {}\"\n",
-                wan_ifaces, proto, pf.wan_port, target, label
+                wan_ifaces, proto, wan_port_nft, target, label
             ));
             forward.push_str(&format!(
                 "        iifname {} ip daddr {} {} dport {} ct state new accept comment \"PF: {}\"\n",
-                wan_ifaces, pf.dst_ip, proto, pf.dst_port, label
+                wan_ifaces, pf.dst_ip, proto, dst_port_nft, label
             ));
             if pf.hairpin_nat {
                 hairpin_post.push_str(&format!(
                     "        iifname \"br-lan\" oifname \"br-lan\" ip daddr {} {} dport {} masquerade comment \"Hairpin: {}\"\n",
-                    pf.dst_ip, proto, pf.dst_port, label
+                    pf.dst_ip, proto, dst_port_nft, label
                 ));
             }
         }
@@ -2141,7 +2266,7 @@ pub fn compile_custom_qos_nft(cfg: &RouterConfig) -> String {
             }
             if let Some(ref port) = rule.dst_port {
                 if !port.is_empty() {
-                    line.push_str(&format!("{} dport {} ", proto, port));
+                    line.push_str(&format!("{} dport {} ", proto, format_nft_port_spec(port)));
                 } else {
                     line.push_str(&format!("meta l4proto {} ", proto));
                 }

@@ -115,8 +115,9 @@ async fn main() -> anyhow::Result<()> {
         let (nft_rules, sqm_script) = {
             let guard = state.read().await;
             let cfg = guard.config_store.current();
+            let live = dataplane::live_iface_names();
             (
-                malachite_config::compile_nftables(cfg),
+                malachite_config::compile_nftables_for_host(cfg, Some(&live)),
                 malachite_config::compile_sqm_cake(&cfg.sqm),
             )
         };
@@ -185,12 +186,11 @@ async fn main() -> anyhow::Result<()> {
 
             let push = {
                 let mut guard = bg_state.write().await;
-                if let Some(prev_rev) = guard.config_store.check_confirm_timeout(Utc::now()) {
+                if let Some(prev_rev) = guard.check_and_apply_confirm_timeout(Utc::now()) {
                     warn!(
-                        "commit-confirm timer expired — automatically rolled back to revision {}",
+                        "commit-confirm timer expired — rolled back revision, SQLite, and kernel ruleset to revision {}",
                         prev_rev
                     );
-                    guard.sync_engine_policy_from_config();
                 }
                 if guard.check_nft_revert_timeout(Utc::now()) {
                     warn!("AI nftables change was not confirmed within 60s — automatically reverted");

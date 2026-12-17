@@ -1330,21 +1330,22 @@ async fn commit_config(
         .config_store
         .commit(req.config.clone(), "admin", &msg, req.confirm_secs)
     {
-        Ok((rev, pending)) => {
-            guard.sync_engine_policy_from_config();
-            let nft = compile_nftables(guard.config_store.current());
-            if guard.apply_kernel {
-                let _ = crate::dataplane::apply_nftables_atomic(&nft);
-            }
-            (
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(nft) => (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "revision": rev,
                     "pending_commit": pending,
                     "nftables": nft
                 })),
-            )
-        }
+            ),
+            Err(nft_err) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!("nftables apply failed; commit rolled back: {}", nft_err)
+                })),
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1363,29 +1364,30 @@ async fn add_firewall_rule(
         .config_store
         .commit(cand, "admin", &format!("Added firewall rule '{}'", rule.name), Some(60))
     {
-        Ok((rev, pending)) => {
-            if let Some(latest) = guard.config_store.history().first() {
-                let _ = guard.store.save_config_revision(latest);
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit(
+                    "admin",
+                    "add_firewall_rule",
+                    &rule.name,
+                    &format!("Committed revision #{} (60s commit-confirm)", rev),
+                );
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "revision": rev,
+                        "pending_commit": pending,
+                        "config": guard.config_store.current().redacted()
+                    })),
+                )
             }
-            if guard.apply_kernel {
-                let nft = compile_nftables(guard.config_store.current());
-                let _ = crate::dataplane::apply_nftables_atomic(&nft);
-            }
-            guard.store.record_audit(
-                "admin",
-                "add_firewall_rule",
-                &rule.name,
-                &format!("Committed revision #{} (60s commit-confirm)", rev),
-            );
-            (
-                StatusCode::OK,
+            Err(nft_err) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
-                    "revision": rev,
-                    "pending_commit": pending,
-                    "config": guard.config_store.current().redacted()
+                    "error": format!("nftables apply failed; commit rolled back: {}", nft_err)
                 })),
-            )
-        }
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1396,7 +1398,10 @@ async fn add_firewall_rule(
 async fn confirm_config(State(ctx): State<AppContext>) -> impl IntoResponse {
     let mut guard = ctx.state.write().await;
     match guard.config_store.confirm() {
-        Ok(rev) => (StatusCode::OK, Json(serde_json::json!({ "confirmed_revision": rev }))),
+        Ok(rev) => {
+            let _ = guard.store.clear_pending_confirm();
+            (StatusCode::OK, Json(serde_json::json!({ "confirmed_revision": rev })))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1406,12 +1411,11 @@ async fn confirm_config(State(ctx): State<AppContext>) -> impl IntoResponse {
 
 async fn rollback_config(State(ctx): State<AppContext>) -> impl IntoResponse {
     let mut guard = ctx.state.write().await;
-    match guard.config_store.rollback() {
+    match guard.apply_rollback_and_sync() {
         Ok(rev) => {
-            guard.sync_engine_policy_from_config();
             guard
                 .store
-                .record_audit("admin", "config_rollback", &format!("rev#{}", rev), "Rolled back configuration");
+                .record_audit("admin", "config_rollback", &format!("rev#{}", rev), "Rolled back configuration & kernel ruleset");
             (StatusCode::OK, Json(serde_json::json!({ "rolled_back_to": rev })))
         }
         Err(e) => (
@@ -1427,25 +1431,29 @@ async fn restore_config_revision(
 ) -> impl IntoResponse {
     let mut guard = ctx.state.write().await;
     match guard.config_store.restore_revision(target_rev, "admin") {
-        Ok(new_rev) => {
-            guard.sync_engine_policy_from_config();
-            if let Some(latest) = guard.config_store.history().first() {
-                let _ = guard.store.save_config_revision(latest);
+        Ok(new_rev) => match guard.finalize_nft_commit(None) {
+            Ok(_) => {
+                guard.store.record_audit(
+                    "admin",
+                    "time_travel_restore",
+                    &format!("rev#{} -> rev#{}", target_rev, new_rev),
+                    "Restored historical configuration snapshot",
+                );
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "restored_from": target_rev,
+                        "new_revision": new_rev
+                    })),
+                )
             }
-            guard.store.record_audit(
-                "admin",
-                "time_travel_restore",
-                &format!("rev#{} -> rev#{}", target_rev, new_rev),
-                "Restored historical configuration snapshot",
-            );
-            (
-                StatusCode::OK,
+            Err(nft_err) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
-                    "restored_from": target_rev,
-                    "new_revision": new_rev
+                    "error": format!("nftables apply failed during restore: {}", nft_err)
                 })),
-            )
-        }
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),

@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use malachite_config::{
-    compile_dnsmasq_reservations, compile_nftables, compile_unbound_overrides,
+    compile_dnsmasq_reservations, compile_unbound_overrides,
     compile_wireguard_server, is_valid_mac, wireguard::generate_wireguard_keypair, CustomQosRule,
     DeviceAlias, DhcpReservation, DnsHostOverride, FirewallRule, PortForwardRule, RouterConfig,
     StaticRoute, REDACTED_SECRET,
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokio::process::Command;
 
-use crate::dataplane::{apply_nftables_atomic, is_valid_iface_name, parse_valid_ipv4};
+use crate::dataplane::{is_valid_iface_name, parse_valid_ipv4};
 use crate::state::{AppContext, RuntimeState};
 
 fn ok(v: Value) -> (StatusCode, Json<Value>) {
@@ -35,13 +35,6 @@ fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
 fn persist_latest(guard: &mut RuntimeState) {
     if let Some(latest) = guard.config_store.history().first() {
         let _ = guard.store.save_config_revision(latest);
-    }
-}
-
-fn apply_nft_if_enabled(guard: &RuntimeState) {
-    if guard.apply_kernel {
-        let nft = compile_nftables(guard.config_store.current());
-        let _ = apply_nftables_atomic(&nft);
     }
 }
 
@@ -127,16 +120,17 @@ pub async fn update_firewall_rule(
         .config_store
         .commit(cand, "admin", &format!("Updated firewall rule '{}'", rule.name), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "fw_rule_update", &rule.id, &rule.name);
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "firewall_rules": guard.config_store.current().firewall_rules
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "fw_rule_update", &rule.id, &rule.name);
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "firewall_rules": guard.config_store.current().firewall_rules
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -156,16 +150,17 @@ pub async fn delete_firewall_rule(
         .config_store
         .commit(cand, "admin", &format!("Deleted firewall rule '{}'", id), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "fw_rule_delete", &id, "Removed firewall rule");
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "firewall_rules": guard.config_store.current().firewall_rules
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "fw_rule_delete", &id, "Removed firewall rule");
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "firewall_rules": guard.config_store.current().firewall_rules
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -195,16 +190,17 @@ pub async fn reorder_firewall_rules(
         .config_store
         .commit(cand, "admin", "Reordered firewall rules", None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "fw_rule_reorder", "firewall", "Updated rule priority order");
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "firewall_rules": guard.config_store.current().firewall_rules
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "fw_rule_reorder", "firewall", "Updated rule priority order");
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "firewall_rules": guard.config_store.current().firewall_rules
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -274,21 +270,22 @@ pub async fn upsert_port_forward(
         .config_store
         .commit(cand, "admin", &format!("Saved port forward '{}'", pf.name), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit(
-                "admin",
-                "port_forward_upsert",
-                &pf.name,
-                &format!("{} {} -> {}:{}", pf.proto, pf.wan_port, pf.dst_ip, pf.dst_port),
-            );
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "port_forwards": guard.config_store.current().port_forwards
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit(
+                    "admin",
+                    "port_forward_upsert",
+                    &pf.name,
+                    &format!("{} {} -> {}:{}", pf.proto, pf.wan_port, pf.dst_ip, pf.dst_port),
+                );
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "port_forwards": guard.config_store.current().port_forwards
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -304,16 +301,17 @@ pub async fn delete_port_forward(
         .config_store
         .commit(cand, "admin", &format!("Deleted port forward '{}'", id), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "port_forward_delete", &id, "Removed DNAT rule");
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "port_forwards": guard.config_store.current().port_forwards
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "port_forward_delete", &id, "Removed DNAT rule");
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "port_forwards": guard.config_store.current().port_forwards
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -713,29 +711,30 @@ pub async fn upsert_device_alias(
         .config_store
         .commit(cand, "admin", &format!("Updated device alias {} -> '{}'", ip_norm, alias.name), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            // Update live DeviceProfile hostname immediately so UI reflects it on next 1Hz tick
-            let (vendor, zone) = guard
-                .engine
-                .get_device(&ip_norm)
-                .map(|d| (d.vendor.clone(), d.zone.clone()))
-                .unwrap_or_else(|| ("LAN Host".into(), "LAN".into()));
-            guard
-                .engine
-                .upsert_device_metadata(&ip_norm, &alias.name, &vendor, &zone);
-            if let Some(dev) = guard.engine.get_device(&ip_norm).cloned() {
-                let _ = guard.store.save_device_profile(&dev);
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                // Update live DeviceProfile hostname immediately so UI reflects it on next 1Hz tick
+                let (vendor, zone) = guard
+                    .engine
+                    .get_device(&ip_norm)
+                    .map(|d| (d.vendor.clone(), d.zone.clone()))
+                    .unwrap_or_else(|| ("LAN Host".into(), "LAN".into()));
+                guard
+                    .engine
+                    .upsert_device_metadata(&ip_norm, &alias.name, &vendor, &zone);
+                if let Some(dev) = guard.engine.get_device(&ip_norm).cloned() {
+                    let _ = guard.store.save_device_profile(&dev);
+                }
+                guard.store.record_audit("admin", "device_alias_upsert", &ip_norm, &alias.name);
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "alias": alias,
+                    "aliases": guard.config_store.current().device_aliases
+                }))
             }
-            guard.store.record_audit("admin", "device_alias_upsert", &ip_norm, &alias.name);
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "alias": alias,
-                "aliases": guard.config_store.current().device_aliases
-            }))
-        }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -751,11 +750,10 @@ pub async fn delete_device_alias(
         .config_store
         .commit(cand, "admin", &format!("Removed device alias for {}", ip), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            ok(json!({ "ok": true, "revision": rev, "aliases": guard.config_store.current().device_aliases }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => ok(json!({ "ok": true, "revision": rev, "aliases": guard.config_store.current().device_aliases })),
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -943,12 +941,13 @@ pub async fn upsert_qos_rule(
         .config_store
         .commit(cand, "admin", &format!("Saved custom QoS rule '{}'", rule.name), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "qos_rule_upsert", &rule.name, &rule.dscp);
-            ok(json!({ "ok": true, "revision": rev, "rules": guard.config_store.current().custom_qos_rules }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "qos_rule_upsert", &rule.name, &rule.dscp);
+                ok(json!({ "ok": true, "revision": rev, "rules": guard.config_store.current().custom_qos_rules }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -964,11 +963,10 @@ pub async fn delete_qos_rule(
         .config_store
         .commit(cand, "admin", &format!("Deleted QoS rule '{}'", id), None)
     {
-        Ok((rev, _)) => {
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            ok(json!({ "ok": true, "revision": rev, "rules": guard.config_store.current().custom_qos_rules }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => ok(json!({ "ok": true, "revision": rev, "rules": guard.config_store.current().custom_qos_rules })),
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -1173,18 +1171,18 @@ pub async fn import_config(
     req.config.restore_secrets_from(guard.config_store.current());
     let msg = req.message.unwrap_or_else(|| "Imported JSON config backup".into());
     match guard.config_store.commit(req.config, "admin", &msg, req.confirm_secs) {
-        Ok((rev, pending)) => {
-            guard.sync_engine_policy_from_config();
-            persist_latest(&mut guard);
-            apply_nft_if_enabled(&guard);
-            guard.store.record_audit("admin", "config_import", &format!("rev #{}", rev), &msg);
-            ok(json!({
-                "ok": true,
-                "revision": rev,
-                "pending_commit": pending,
-                "config": guard.config_store.current().redacted()
-            }))
-        }
+        Ok((rev, pending)) => match guard.finalize_nft_commit(pending.as_ref()) {
+            Ok(_) => {
+                guard.store.record_audit("admin", "config_import", &format!("rev #{}", rev), &msg);
+                ok(json!({
+                    "ok": true,
+                    "revision": rev,
+                    "pending_commit": pending,
+                    "config": guard.config_store.current().redacted()
+                }))
+            }
+            Err(nft_err) => err(StatusCode::UNPROCESSABLE_ENTITY, format!("nftables apply failed; rolled back: {}", nft_err)),
+        },
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

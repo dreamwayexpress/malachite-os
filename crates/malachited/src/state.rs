@@ -131,13 +131,43 @@ impl RuntimeState {
     ) -> Self {
         let store = StateStore::open(state_dir);
 
-        // Rehydrate persisted config revisions across reboots (falling back to bootstrap defaults)
-        let saved_revs = store.load_config_revisions().unwrap_or_default();
+        // Rehydrate persisted config revisions across reboots (falling back to bootstrap defaults).
+        // If an unconfirmed commit-confirm transaction was active before restart, roll it back.
+        let mut saved_revs = store.load_config_revisions().unwrap_or_default();
+        if let Ok(Some(pending)) = store.load_pending_confirm() {
+            saved_revs.retain(|r| r.revision != pending.candidate_revision);
+            let _ = store.delete_config_revision(pending.candidate_revision);
+            let _ = store.clear_pending_confirm();
+            store.record_audit(
+                "system",
+                "commit_confirm_startup_rollback",
+                &format!("rev#{}", pending.candidate_revision),
+                &format!(
+                    "Unconfirmed commit revision #{} rolled back to #{} across restart",
+                    pending.candidate_revision, pending.previous_revision
+                ),
+            );
+        }
         let config_store = if saved_revs.is_empty() {
             let mut initial = RouterConfig::default();
             if !dev_sim {
                 // Safe production default on bare metal: ObserveOnly until operator opts into Assisted/Autonomous
                 initial.defense_policy.autonomy_mode = malachite_ml::AutonomyMode::ObserveOnly;
+                if let Some(detected_wan) = crate::dataplane::detected_physical_wan_iface() {
+                    for iface in &mut initial.interfaces {
+                        if iface.role == malachite_config::InterfaceRole::Wan && iface.name == "wan0" {
+                            iface.name = detected_wan.clone();
+                        }
+                    }
+                    if let Some(link0) = initial.multi_wan.links.first_mut() {
+                        if link0.interface == "wan0" {
+                            link0.interface = detected_wan.clone();
+                        }
+                    }
+                    if initial.sqm.wan_interface == "wan0" {
+                        initial.sqm.wan_interface = detected_wan;
+                    }
+                }
             }
             let cs = ConfigStore::new(initial);
             if let Some(latest) = cs.history().first() {
@@ -330,7 +360,12 @@ impl RuntimeState {
         let mut res = crate::dataplane::apply_nftables_atomic(&format!("flush ruleset\n{}", pending.snapshot));
         if !res.applied {
             // Fallback: at minimum restore Malachite's compiled policy so management access returns.
-            res = crate::dataplane::apply_nftables_atomic(&malachite_config::compile_nftables(self.config_store.current()));
+            let live = crate::dataplane::live_iface_names();
+            let nft = malachite_config::compile_nftables_for_host(
+                self.config_store.current(),
+                Some(&live),
+            );
+            res = crate::dataplane::apply_nftables_atomic(&nft);
         }
         self.store.record_audit(
             "system",
@@ -339,6 +374,65 @@ impl RuntimeState {
             &format!("{} | change: {}", res.message, pending.snippet_preview),
         );
         true
+    }
+
+    /// Apply a newly committed config to the kernel (`--apply-kernel`). If nftables fails,
+    /// immediately roll back `config_store` without persisting the broken revision to SQLite.
+    pub fn finalize_nft_commit(
+        &mut self,
+        pending: Option<&PendingCommit>,
+    ) -> Result<String, String> {
+        let live = crate::dataplane::live_iface_names();
+        let nft = malachite_config::compile_nftables_for_host(
+            self.config_store.current(),
+            Some(&live),
+        );
+        if self.apply_kernel {
+            let res = crate::dataplane::apply_nftables_atomic(&nft);
+            if !res.applied {
+                let _ = self.config_store.rollback();
+                self.sync_engine_policy_from_config();
+                return Err(res.message);
+            }
+        }
+        self.sync_engine_policy_from_config();
+        if let Some(latest) = self.config_store.history().first() {
+            let _ = self.store.save_config_revision(latest);
+        }
+        if let Some(p) = pending {
+            let _ = self.store.save_pending_confirm(
+                p.previous_revision,
+                p.new_revision,
+                p.expires_at,
+            );
+        }
+        Ok(nft)
+    }
+
+    /// Roll back the latest config revision across memory, SQLite, and live kernel policy.
+    pub fn apply_rollback_and_sync(&mut self) -> Result<u64, malachite_config::ConfigError> {
+        let popped_rev = self.config_store.current_revision();
+        let prev_rev = self.config_store.rollback()?;
+        let _ = self.store.delete_config_revision(popped_rev);
+        let _ = self.store.clear_pending_confirm();
+        self.sync_engine_policy_from_config();
+        if self.apply_kernel {
+            if let Err(err) =
+                crate::dataplane::apply_active_config_to_kernel(self.config_store.current(), &self.state_dir)
+            {
+                tracing::error!("Kernel rollback re-apply failed: {}", err);
+            }
+        }
+        Ok(prev_rev)
+    }
+
+    /// Check `commit-confirm` timer and execute full kernel + SQLite rollback if expired.
+    pub fn check_and_apply_confirm_timeout(&mut self, now: DateTime<Utc>) -> Option<u64> {
+        let pending = self.config_store.pending_confirm()?;
+        if now < pending.expires_at {
+            return None;
+        }
+        self.apply_rollback_and_sync().ok()
     }
 
     /// Re-apply the active config's defense policy to the ML engine without dropping the
@@ -724,4 +818,39 @@ pub fn lan_subnets_from_config(cfg: &malachite_config::RouterConfig) -> Vec<Stri
     nets.sort();
     nets.dedup();
     nets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_confirm_persisted_rollback_on_restart() {
+        let dir = std::env::temp_dir().join(format!("mlc-state-reboot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let mut st = RuntimeState::new("test".into(), &dir, false, false, true);
+            assert_eq!(st.config_store.current_revision(), 1);
+            let mut cand = st.config_store.current().clone();
+            cand.hostname = "unconfirmed-gw".into();
+            let (rev, pending) = st
+                .config_store
+                .commit(cand, "admin", "Risky change", Some(60))
+                .unwrap();
+            assert_eq!(rev, 2);
+            st.finalize_nft_commit(pending.as_ref()).unwrap();
+            assert_eq!(st.config_store.current().hostname, "unconfirmed-gw");
+            assert!(st.store.load_pending_confirm().unwrap().is_some());
+        }
+
+        // Simulate daemon restart while pending_confirm was still active
+        let st2 = RuntimeState::new("test".into(), &dir, false, false, true);
+        assert_eq!(st2.config_store.current_revision(), 1);
+        assert_eq!(st2.config_store.current().hostname, "malachite-gw");
+        assert!(st2.store.load_pending_confirm().unwrap().is_none());
+        assert_eq!(st2.store.load_config_revisions().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
