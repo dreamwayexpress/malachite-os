@@ -310,25 +310,28 @@ impl MlQosEngine {
         }
 
         let raw_delta = (measured_rtt_ms - self.tuner.baseline_rtt_ms).max(0.0);
+        let measured_bloat = (raw_delta * 10.0).round() / 10.0;
+        let measured_live = (measured_rtt_ms * 10.0).round() / 10.0;
+        let measured_jitter = compute_ipdv_jitter(&self.rtt_samples);
+        let measured_grade = grade_for_bloat(measured_bloat).into();
+
+        self.tuner.bloat_delta_ms = measured_bloat;
+        self.tuner.live_rtt_ms = measured_live;
+        self.tuner.gaming_jitter_ms = measured_jitter;
+        self.tuner.grade = measured_grade;
 
         if self.tuner.enabled {
             if raw_delta > 3.0 || (heavy_bulk_active && self.tuner.gaming_boost_active) {
-                // Trim shaper ceiling to 88-92% of line rate to keep ISP queues completely empty
+                // Trim shaper ceiling to 88-92% of line rate to drain upstream/downstream queues
                 let target_down = ((self.tuner.configured_down_mbps as f64) * 0.89).round() as u32;
                 let target_up = ((self.tuner.configured_up_mbps as f64) * 0.90).round() as u32;
                 self.tuner.effective_down_mbps = target_down.max(20);
                 self.tuner.effective_up_mbps = target_up.max(10);
-                // With CAKE diffserv4 EF tin active, actual voice/gaming latency stays flat
-                self.tuner.bloat_delta_ms = (raw_delta * 0.14).clamp(0.3, 1.4);
-                self.tuner.live_rtt_ms =
-                    ((self.tuner.baseline_rtt_ms + self.tuner.bloat_delta_ms) * 10.0).round() / 10.0;
-                self.tuner.gaming_jitter_ms = 0.45;
-                self.tuner.grade = "A+".into();
                 self.tuner.last_adjustment_reason = format!(
-                    "Gaming/Voice EF boost active under bulk load — trimmed CAKE to {}M↓/{}M↑ (bloat held to +{:.1}ms)",
+                    "Bufferbloat +{:.1}ms under load — trimmed CAKE ceiling to {}M↓/{}M↑",
+                    self.tuner.bloat_delta_ms,
                     self.tuner.effective_down_mbps,
-                    self.tuner.effective_up_mbps,
-                    self.tuner.bloat_delta_ms
+                    self.tuner.effective_up_mbps
                 );
             } else {
                 // Smoothly recover toward full configured bandwidth
@@ -339,28 +342,13 @@ impl MlQosEngine {
                 self.tuner.effective_down_mbps =
                     (self.tuner.effective_down_mbps + step_down).min(self.tuner.configured_down_mbps);
                 self.tuner.effective_up_mbps = self.tuner.configured_up_mbps;
-                self.tuner.bloat_delta_ms = (raw_delta * 0.4).min(1.5);
-                self.tuner.live_rtt_ms =
-                    ((self.tuner.baseline_rtt_ms + self.tuner.bloat_delta_ms) * 10.0).round() / 10.0;
-                self.tuner.gaming_jitter_ms = 0.35;
-                self.tuner.grade = "A+".into();
                 self.tuner.last_adjustment_reason =
-                    "Link healthy — CAKE diffserv4 holding sub-millisecond jitter".into();
+                    "Link healthy — measured WAN bloat within normal bounds".into();
             }
         } else {
             // Unshaped link suffers real bufferbloat under load
             self.tuner.effective_down_mbps = self.tuner.configured_down_mbps;
             self.tuner.effective_up_mbps = self.tuner.configured_up_mbps;
-            self.tuner.bloat_delta_ms = (raw_delta * 10.0).round() / 10.0;
-            self.tuner.live_rtt_ms = (measured_rtt_ms * 10.0).round() / 10.0;
-            self.tuner.gaming_jitter_ms = if raw_delta > 25.0 { 18.4 } else { 3.2 };
-            self.tuner.grade = if raw_delta > 40.0 {
-                "D".into()
-            } else if raw_delta > 15.0 {
-                "C".into()
-            } else {
-                "B".into()
-            };
             self.tuner.last_adjustment_reason =
                 "Adaptive ML QoS disabled — raw ISP queue bloat unmitigated".into();
         }
@@ -369,9 +357,13 @@ impl MlQosEngine {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.tuner.enabled = enabled;
         if enabled {
-            self.observe_wan_rtt(self.tuner.baseline_rtt_ms + 0.6, false);
+            self.tuner.last_adjustment_reason =
+                "Adaptive ML QoS enabled — awaiting live WAN RTT samples".into();
         } else {
-            self.observe_wan_rtt(self.tuner.baseline_rtt_ms + 46.0, true);
+            self.tuner.effective_down_mbps = self.tuner.configured_down_mbps;
+            self.tuner.effective_up_mbps = self.tuner.configured_up_mbps;
+            self.tuner.last_adjustment_reason =
+                "Adaptive ML QoS disabled — raw ISP queue bloat unmitigated".into();
         }
     }
 
@@ -437,6 +429,35 @@ impl MlQosEngine {
         out.push_str("}\n");
         out
     }
+}
+
+fn grade_for_bloat(bloat_ms: f64) -> &'static str {
+    if bloat_ms < 5.0 {
+        "A+"
+    } else if bloat_ms < 15.0 {
+        "A"
+    } else if bloat_ms < 30.0 {
+        "B"
+    } else if bloat_ms < 60.0 {
+        "C"
+    } else if bloat_ms < 120.0 {
+        "D"
+    } else {
+        "F"
+    }
+}
+
+fn compute_ipdv_jitter(samples: &VecDeque<f64>) -> f64 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for i in 1..samples.len() {
+        sum += (samples[i] - samples[i - 1]).abs();
+        count += 1;
+    }
+    ((sum / count as f64) * 10.0).round() / 10.0
 }
 
 fn tin_rank(tin: CakeTin) -> u8 {
@@ -515,7 +536,14 @@ mod tests {
         let mut qos = MlQosEngine::new(1000, 1000);
         qos.observe_wan_rtt(45.0, true);
         assert!(qos.tuner.effective_down_mbps < 1000);
-        assert!(qos.tuner.bloat_delta_ms < 2.0);
+        assert!(qos.tuner.bloat_delta_ms > 20.0, "must report real measured bloat");
+        assert_ne!(qos.tuner.grade, "A+");
+        assert_eq!(qos.tuner.live_rtt_ms, 45.0);
+
+        // When subsequent RTT drops back near baseline, grade recovers honestly
+        qos.observe_wan_rtt(12.2, false);
+        assert!(qos.tuner.bloat_delta_ms < 5.0);
         assert_eq!(qos.tuner.grade, "A+");
+        assert!(qos.tuner.gaming_jitter_ms > 0.0);
     }
 }

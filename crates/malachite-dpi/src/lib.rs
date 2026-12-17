@@ -254,13 +254,18 @@ fn inspect_l7_payload_inner(
         };
     }
 
-    // 6. QUIC Long Header Initial packet (UDP, fixed bit 0x40 + long header 0x80, v1 = 0x00000001)
+    // 6. QUIC Long Header Initial packet (UDP, fixed bit 0x40 + long header 0x80)
     if proto == 17 && payload.len() >= 6 && (payload[0] & 0xc0) == 0xc0 {
         let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
         if version == 0x0000_0001 || version == 0x6b33_43cf {
+            let label = if version == 0x6b33_43cf {
+                "QUIC v2"
+            } else {
+                "QUIC v1"
+            };
             return DpiMetadata {
                 app_protocol: Some(AppProtocol::Quic),
-                app_name: "QUIC / HTTP3".into(),
+                app_name: label.into(),
                 app_category: Some(AppCategory::Web),
                 ..Default::default()
             };
@@ -393,6 +398,7 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
     let mut alpn: Option<String> = None;
     let mut supported_version: u16 = client_version;
     let mut extensions = Vec::new();
+    let mut sig_algs: Vec<u16> = Vec::new();
 
     if pos + 2 <= data.len() {
         let ext_total_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
@@ -430,6 +436,20 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
                     if let Ok(p) = std::str::from_utf8(&ext_data[3..3 + proto_len]) {
                         alpn = Some(p.to_string());
                     }
+                }
+            }
+
+            // Signature Algorithms extension (0x000d) — preserve wire order per JA4 spec
+            if ext_type == 0x000d && ext_data.len() >= 2 {
+                let sig_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                let sig_end = usize::min(2 + sig_len, ext_data.len());
+                let mut spos = 2;
+                while spos + 2 <= sig_end {
+                    let alg = u16::from_be_bytes([ext_data[spos], ext_data[spos + 1]]);
+                    if !is_grease(alg) {
+                        sig_algs.push(alg);
+                    }
+                    spos += 2;
                 }
             }
 
@@ -491,7 +511,19 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<DpiMetadata> {
         .map(|e| format!("{:04x}", e))
         .collect::<Vec<_>>()
         .join(",");
-    let ext_hash = short_sha256(&ext_csv);
+    let sig_csv = sig_algs
+        .iter()
+        .map(|a| format!("{:04x}", a))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ext_c_input = if sig_csv.is_empty() {
+        ext_csv
+    } else if ext_csv.is_empty() {
+        sig_csv
+    } else {
+        format!("{}_{}", ext_csv, sig_csv)
+    };
+    let ext_hash = short_sha256(&ext_c_input);
 
     let ja4 = format!(
         "t{}{}{:02}{:02}{}_{}_{}",
@@ -830,5 +862,62 @@ mod tests {
         assert_eq!(dl_tls.app_name, "HTTPS / TLS");
         let dl_quic = inspect_l7_payload_bidirectional(17, 443, 54321, &[0x40, 0x11, 0x22, 0x33]);
         assert_eq!(dl_quic.app_name, "QUIC / HTTP3");
+    }
+
+    #[test]
+    fn ja4_ext_hash_includes_unsorted_signature_algorithms_and_quic_versions() {
+        // Build TLS ClientHello with SNI, ALPN h2, supported_versions (0x002b), and sig_algs (0x000d)
+        let sni_bytes = b"example.org";
+        let list_len = (sni_bytes.len() + 3) as u16;
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        sni_ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni_bytes);
+
+        let alpn_ext: &[u8] = &[0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2'];
+        let sv_ext: &[u8] = &[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
+        // signature_algorithms 0x000d with wire order [0x0403, 0x0804, 0x0401] (unsorted!)
+        let sig_ext: &[u8] = &[0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01];
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&sni_ext);
+        exts.extend_from_slice(alpn_ext);
+        exts.extend_from_slice(sv_ext);
+        exts.extend_from_slice(sig_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0xaa; 32]);
+        body.push(0);
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = vec![0x01];
+        let hs_len = body.len() as u32;
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+
+        let meta = inspect_l7_payload(6, 443, &rec);
+        let ja4 = meta.ja4.expect("ja4 present");
+        let expected_c = short_sha256("000d,002b_0403,0804,0401");
+        assert!(ja4.ends_with(&expected_c), "got {}, expected _{}", ja4, expected_c);
+
+        let q1 = inspect_l7_payload(17, 443, &[0xc0, 0x00, 0x00, 0x00, 0x01, 0x08]);
+        assert_eq!(q1.app_name, "QUIC v1");
+        let q2 = inspect_l7_payload(17, 443, &[0xc0, 0x6b, 0x33, 0x43, 0xcf, 0x08]);
+        assert_eq!(q2.app_name, "QUIC v2");
     }
 }

@@ -64,18 +64,50 @@ def main() -> int:
         for kind, subject, note in cur.execute("SELECT kind, subject, note FROM ai_memory ORDER BY id ASC"):
             if kind not in ("topology_note", "fp_policy", "operator_feedback"):
                 continue
+            note_l = (note or "").lower()
+            if kind == "operator_feedback":
+                is_mal = "[verdict:malicious]" in note_l or "as malicious" in note_l
+                is_ben = "[verdict:benign]" in note_l or "as benign" in note_l or "false positive" in note_l
+                if is_mal and not is_ben:
+                    verdict = {
+                        "verdict": "malicious_operator_verified",
+                        "action": "confirm_malicious",
+                        "subject": subject,
+                        "kind": kind,
+                    }
+                    assistant = (
+                        f"**Operator-Verified Threat (`{subject}`):** {note}\n\n"
+                        f"Maintain escalated containment / XDP block on confirmed malicious indicators:\n\n"
+                        f"```json\n{json.dumps(verdict, indent=2)}\n```"
+                    )
+                elif is_ben and not is_mal:
+                    verdict = {
+                        "verdict": "benign_operator_verified",
+                        "action": "mark_benign",
+                        "subject": subject,
+                        "kind": kind,
+                    }
+                    assistant = (
+                        f"**Operator-Verified Baseline (`{subject}`):** {note}\n\n"
+                        f"Respect this operator ruling in future triage and avoid false-positive quarantine:\n\n"
+                        f"```json\n{json.dumps(verdict, indent=2)}\n```"
+                    )
+                else:
+                    print(f"Skipping ambiguous operator_feedback row for {subject!r}")
+                    continue
+            else:
+                verdict = {
+                    "verdict": "benign_operator_verified",
+                    "action": "mark_benign",
+                    "subject": subject,
+                    "kind": kind,
+                }
+                assistant = (
+                    f"**Operator-Verified Baseline (`{subject}`):** {note}\n\n"
+                    f"Respect this operator ruling in future triage and avoid false-positive quarantine:\n\n"
+                    f"```json\n{json.dumps(verdict, indent=2)}\n```"
+                )
             user = f"Operator ruling check for `{subject}` (memory kind `{kind}`): what is the confirmed baseline status and expected handling?"
-            verdict = {
-                "verdict": "benign_operator_verified",
-                "action": "mark_benign",
-                "subject": subject,
-                "kind": kind,
-            }
-            assistant = (
-                f"**Operator-Verified Baseline (`{subject}`):** {note}\n\n"
-                f"Respect this operator ruling in future triage and avoid false-positive quarantine:\n\n"
-                f"```json\n{json.dumps(verdict, indent=2)}\n```"
-            )
             rows.append({
                 "category": "live_router_baseline",
                 "messages": [
