@@ -208,11 +208,16 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let display_enabled = state.read().await.config_store.current().modules.display_telemetry_enabled;
+    let display_enabled = {
+        let mut guard = state.write().await;
+        guard.display_listen_override = cli.display_listen;
+        guard.config_store.current().modules.display_telemetry_enabled
+    };
     if let Some(display_addr) = cli.display_listen.or_else(|| {
-        display_enabled.then(|| SocketAddr::from(([0, 0, 0, 0], 8088)))
+        display_enabled.then(screen::default_display_bind_addr)
     }) {
-        screen::spawn_display_server(display_addr, state.clone());
+        let stop_tx = screen::spawn_display_server(display_addr, state.clone());
+        state.write().await.display_shutdown = Some(stop_tx);
     }
 
     if !cli.dev_sim {

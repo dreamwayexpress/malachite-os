@@ -593,14 +593,37 @@ struct AiTestReq {
     api_key: Option<String>,
 }
 
+fn should_attach_saved_ai_key(configured_endpoint: &str, requested_endpoint: &str) -> bool {
+    let (Ok(a), Ok(b)) = (
+        reqwest::Url::parse(configured_endpoint.trim()),
+        reqwest::Url::parse(requested_endpoint.trim()),
+    ) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 async fn ai_test_connection(
     State(ctx): State<AppContext>,
     Json(req): Json<AiTestReq>,
 ) -> Json<serde_json::Value> {
-    let saved_key = ctx.state.read().await.config_store.current().ai.api_key.clone();
+    let (configured_endpoint, saved_key) = {
+        let guard = ctx.state.read().await;
+        let ai = &guard.config_store.current().ai;
+        (ai.endpoint.clone(), ai.api_key.clone())
+    };
     let key_env = std::env::var("MALACHITE_AI_API_KEY").ok();
     let req_key = req.api_key.as_deref().filter(|k| !k.is_empty() && *k != malachite_config::REDACTED_SECRET);
-    let effective_key = req_key.or(saved_key.as_deref()).or(key_env.as_deref());
+    let same_origin = should_attach_saved_ai_key(&configured_endpoint, &req.endpoint);
+    let effective_key = req_key.or_else(|| {
+        if same_origin {
+            saved_key.as_deref().or(key_env.as_deref())
+        } else {
+            None
+        }
+    });
     let res = test_ai_connection(&req.endpoint, &req.model, effective_key).await;
     Json(serde_json::to_value(res).unwrap())
 }
@@ -939,11 +962,12 @@ fn required_scope_for(method: &Method, path: &str) -> Option<AuthScope> {
 
     let is_read_method = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
 
-    // High-privilege admin-only endpoints (credentials, API keys, LLM memory/test, live nft/SQM/network/WG/system/TLS/AP mutations)
+    // High-privilege admin-only endpoints (credentials, API keys, LLM memory/test, sim trigger, live nft/SQM/network/WG/system/TLS/AP mutations)
     if path.starts_with("/api/auth/")
         || path.starts_with("/api/ai/memory")
         || path.starts_with("/api/ai/apply-nft")
         || path == "/api/ai/test"
+        || path == "/api/sim/trigger"
         || (!is_read_method
             && (path == "/api/ai/settings"
                 || path == "/api/defense/policy"
@@ -983,7 +1007,7 @@ async fn auth_middleware(State(ctx): State<AppContext>, mut req: Request, next: 
         return next.run(req).await;
     };
 
-    let identity = {
+    let (identity, must_change_password) = {
         let guard = ctx.state.read().await;
         if !guard.auth.enforce_auth {
             drop(guard);
@@ -1004,8 +1028,19 @@ async fn auth_middleware(State(ctx): State<AppContext>, mut req: Request, next: 
             )
                 .into_response();
         };
-        id
+        (id, guard.auth.must_change_password())
     };
+
+    if must_change_password && req.uri().path() != "/api/auth/password" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Password rotation required before using appliance API",
+                "must_change_password": true
+            })),
+        )
+            .into_response();
+    }
 
     if !identity.scope.allows(required) {
         return (
@@ -1167,7 +1202,7 @@ async fn change_admin_password(
                 "admin",
                 "password_rotated",
                 "admin",
-                "Admin password rotated; session key rotated (all other sessions invalidated)",
+                "Admin password rotated; session key rotated & API tokens revoked",
             );
             // Re-issue a session for the operator who just rotated, under the new signing key.
             let (token, expires_at) = guard.auth.issue_session_token("admin");
@@ -1181,7 +1216,12 @@ async fn change_admin_password(
             (
                 StatusCode::OK,
                 resp_headers,
-                Json(serde_json::json!({ "ok": true, "sessions_revoked": true, "expires_at": expires_at })),
+                Json(serde_json::json!({
+                    "ok": true,
+                    "sessions_revoked": true,
+                    "api_tokens_revoked": true,
+                    "expires_at": expires_at
+                })),
             )
         }
         Err(e) => (
@@ -2221,16 +2261,46 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
     if snippet.len() > 16 * 1024 {
         return Err("Refused by Anti-Lockout Guard: snippet exceeds 16 KiB".into());
     }
-    // Lowercase, strip `#` comments, collapse whitespace.
-    let cleaned: String = snippet
-        .to_lowercase()
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut collapsed = String::with_capacity(cleaned.len());
+
+    // Extract double-quoted literals (replaced with "__q__" in the token stream) and strip `# ...`
+    // comments outside quotes so comment text cannot spoof `saddr`/`iifname` qualifiers.
+    let mut extracted_quoted: Vec<String> = Vec::new();
+    let mut unquoted = String::with_capacity(snippet.len());
+    let mut in_quote = false;
+    let mut in_comment = false;
+    let mut quote_buf = String::new();
+
+    for ch in snippet.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                unquoted.push('\n');
+            }
+            continue;
+        }
+        if in_quote {
+            if ch == '"' {
+                in_quote = false;
+                extracted_quoted.push(quote_buf.to_lowercase());
+                quote_buf.clear();
+                unquoted.push_str("__q__");
+            } else {
+                quote_buf.push(ch);
+            }
+        } else if ch == '"' {
+            in_quote = true;
+        } else if ch == '#' {
+            in_comment = true;
+        } else {
+            for lc in ch.to_lowercase() {
+                unquoted.push(lc);
+            }
+        }
+    }
+
+    let mut collapsed = String::with_capacity(unquoted.len());
     let mut prev_space = false;
-    for ch in cleaned.chars() {
+    for ch in unquoted.chars() {
         if ch.is_whitespace() && ch != '\n' {
             if !prev_space {
                 collapsed.push(' ');
@@ -2252,6 +2322,7 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
     if statements.is_empty() {
         return Err("Empty nftables snippet".into());
     }
+    const MGMT_IFACES: &[&str] = &["lo", "br-lan", "mgmt0", "wg0"];
     for stmt in &statements {
         let first = stmt.split_whitespace().next().unwrap_or("");
         if matches!(first, "flush" | "delete" | "destroy" | "reset" | "replace") {
@@ -2262,11 +2333,25 @@ pub fn check_nft_anti_lockout(snippet: &str) -> Result<(), String> {
         }
         let padded = format!(" {} ", stmt);
         if matches!(first, "add" | "insert")
-            && padded.contains(" rule inet malachite input ")
+            && (padded.contains(" rule inet malachite input ") || padded.contains(" inet malachite input "))
             && (padded.contains(" drop ") || padded.contains(" reject "))
-            && !["saddr", "daddr", "iifname"].iter().any(|q| padded.contains(q))
         {
-            return Err("Refused by Anti-Lockout Guard: unqualified drop/reject in the management input chain".into());
+            let has_saddr = padded.contains(" ip saddr ") || padded.contains(" ip6 saddr ");
+            if !has_saddr {
+                return Err("Refused by Anti-Lockout Guard: unqualified drop/reject in the management input chain".into());
+            }
+            if padded.contains(" iifname ") {
+                let touches_mgmt_quoted = extracted_quoted.iter().any(|q| MGMT_IFACES.contains(&q.as_str()));
+                let touches_mgmt_unquoted = MGMT_IFACES.iter().any(|m| {
+                    padded.contains(&format!(" {} ", m))
+                        || padded.contains(&format!(" {} }}", m))
+                        || padded.contains(&format!("{{ {} ", m))
+                        || padded.contains(&format!("{},", m))
+                });
+                if touches_mgmt_quoted || touches_mgmt_unquoted {
+                    return Err("Refused by Anti-Lockout Guard: management interface drop/reject is forbidden in input chain".into());
+                }
+            }
         }
     }
     Ok(())
@@ -2376,17 +2461,30 @@ struct SimTriggerResp {
 async fn sim_trigger(
     State(ctx): State<AppContext>,
     Json(req): Json<SimTriggerReq>,
-) -> Json<SimTriggerResp> {
+) -> impl IntoResponse {
+    if !ctx.state.read().await.dev_sim {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Attack simulation trigger is disabled outside --dev-sim mode"
+            })),
+        )
+            .into_response();
+    }
     let events = trigger_attack_scenario(&ctx.state, &req.scenario).await;
     let push = {
         let mut guard = ctx.state.write().await;
         guard.build_telemetry_push()
     };
     let _ = ctx.tx.send(push);
-    Json(SimTriggerResp {
-        scenario: req.scenario,
-        events,
-    })
+    (
+        StatusCode::OK,
+        Json(SimTriggerResp {
+            scenario: req.scenario,
+            events,
+        }),
+    )
+        .into_response()
 }
 
 async fn ws_telemetry(ws: WebSocketUpgrade, State(ctx): State<AppContext>) -> impl IntoResponse {
@@ -2701,7 +2799,14 @@ mod tests {
         assert!(check_nft_anti_lockout("flush  table inet malachite").is_err());
         assert!(check_nft_anti_lockout("destroy table inet malachite").is_err());
         assert!(check_nft_anti_lockout("add rule inet malachite input drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input iifname \"br-lan\" drop").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input drop comment \"saddr\"").is_err());
+        assert!(check_nft_anti_lockout("add rule inet malachite input drop # ip saddr 1.2.3.4").is_err());
         assert!(check_nft_anti_lockout("chain input { type filter hook input priority 0; policy drop; }").is_err());
+        assert!(check_nft_anti_lockout(
+            "add rule inet malachite input iifname \"wan0\" ip saddr 198.51.100.10 drop"
+        )
+        .is_ok());
         assert!(check_nft_anti_lockout(
             "add rule inet malachite forward ip saddr 192.168.10.0/24 ip daddr 192.168.1.0/24 drop"
         )
@@ -2710,6 +2815,104 @@ mod tests {
             "add element inet malachite_defense blocked_ips { 203.0.113.9 timeout 15m }"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn ai_test_same_origin_check() {
+        assert!(should_attach_saved_ai_key(
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/models"
+        ));
+        assert!(!should_attach_saved_ai_key(
+            "https://api.openai.com/v1/chat/completions",
+            "https://evil.example.com/steal"
+        ));
+        assert!(!should_attach_saved_ai_key(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.0.0.1:9999/v1/chat/completions"
+        ));
+    }
+
+    #[tokio::test]
+    async fn production_sim_trigger_disabled_and_must_change_password_enforced() {
+        let dir = std::env::temp_dir().join(format!("mlc-phase1-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = crate::state::RuntimeState::new("prod".into(), &dir, false, false, false);
+        let init_pw = std::fs::read_to_string(dir.join("initial-admin-password.txt"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let adm_tok = st.auth.create_api_token("adm", "admin").1;
+        let pre_tok = st.auth.create_api_token("pre-pw", "admin").1;
+        let state = Arc::new(RwLock::new(st));
+        let (tx, _) = broadcast::channel(8);
+        let ctx = AppContext { state, tx };
+        let app = build_router(ctx.clone(), None);
+
+        // must_change_password blocks regular API endpoints with 403
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/overview")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", adm_tok))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Rotating password via /api/auth/password succeeds and revokes pre-existing API tokens
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/password")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", adm_tok))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"current_password":"{}","new_password":"NewStrongPass!2026"}}"#,
+                        init_pw
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/overview")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", pre_tok))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Mint fresh admin token; /api/sim/trigger must still return 403 when dev_sim=false
+        let new_adm_tok = ctx.state.write().await.auth.create_api_token("adm2", "admin").1;
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sim/trigger")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", new_adm_tok))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scenario":"dga_dns"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

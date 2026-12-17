@@ -299,8 +299,9 @@ impl AuthManager {
         self.admin_password_hash = new_hash;
         self.must_change_password = false;
 
-        // Rotate the session HMAC key so every previously issued session (incl. stolen ones) dies.
+        // Rotate the session HMAC key and revoke all API tokens so previously issued credentials die.
         self.signing_secret = Self::generate_signing_secret();
+        self.tokens.clear();
         if let Some(ref dir) = self.state_dir {
             let _ = write_private_file(&dir.join("session.key"), hex::encode(self.signing_secret).as_bytes());
         }
@@ -660,19 +661,25 @@ mod tests {
         assert_eq!(pw.len(), 20);
         assert!(auth.verify_admin_password(&pw));
 
-        // Issue a session BEFORE password rotation -> rotation must invalidate it (M2)
+        // Issue a session and API token BEFORE password rotation -> rotation must invalidate both
         let (tok_pre_rotate, _) = auth.issue_session_token("admin");
+        let (_, api_pre_rotate) = auth.create_api_token("pre-rotate-ci", "admin");
         assert_eq!(auth.verify_session_token(&tok_pre_rotate).as_deref(), Some("admin"));
+        assert!(auth.authenticate_bearer(&api_pre_rotate).is_some());
 
         // Short password rejected
         assert!(auth.change_admin_password(&pw, "short").is_err());
-        // Valid rotation removes initial-admin-password.txt, rotates session.key, and persists across restart
+        // Valid rotation removes initial-admin-password.txt, rotates session.key, revokes API tokens, and persists across restart
         auth.change_admin_password(&pw, "MalachiteSecurePass!2026").unwrap();
         assert!(!dir.join("initial-admin-password.txt").exists());
         assert!(!auth.must_change_password());
         assert!(
             auth.verify_session_token(&tok_pre_rotate).is_none(),
             "sessions issued before password rotation must be invalidated"
+        );
+        assert!(
+            auth.authenticate_bearer(&api_pre_rotate).is_none(),
+            "API tokens issued before password rotation must be invalidated"
         );
 
         // Mint an API token AND revoke a session token, then reload from disk

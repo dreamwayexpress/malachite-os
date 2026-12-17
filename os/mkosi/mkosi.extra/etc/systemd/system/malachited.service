@@ -3,6 +3,7 @@ Description=Malachite OS Control Plane, Live DPI & Adaptive Defense Daemon
 Documentation=https://malachiteos.com
 After=network-online.target nftables.service
 Wants=network-online.target
+Requires=nftables.service
 
 [Service]
 Type=simple

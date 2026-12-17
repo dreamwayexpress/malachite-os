@@ -1401,6 +1401,17 @@ pub async fn update_modules(
         Ok((rev, _)) => {
             persist_latest(&mut guard);
             guard.sync_engine_policy_from_config();
+            if incoming.display_telemetry_enabled {
+                if guard.display_shutdown.is_none() {
+                    let addr = guard
+                        .display_listen_override
+                        .unwrap_or_else(crate::screen::default_display_bind_addr);
+                    let stop_tx = crate::screen::spawn_display_server(addr, ctx.state.clone());
+                    guard.display_shutdown = Some(stop_tx);
+                }
+            } else if let Some(stop_tx) = guard.display_shutdown.take() {
+                let _ = stop_tx.send(());
+            }
             guard.store.record_audit(
                 "admin",
                 "modules_update",

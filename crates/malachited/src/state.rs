@@ -95,6 +95,10 @@ pub struct RuntimeState {
     pub engine: AdaptiveDefenseEngine,
     pub config_store: ConfigStore,
     pub tls: crate::tls::TlsManager,
+    /// Optional shutdown handle for the LAN display telemetry HTTP server.
+    pub display_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Explicit CLI `--display-listen` override, if configured.
+    pub display_listen_override: Option<std::net::SocketAddr>,
     /// Unconfirmed AI nftables change awaiting operator confirmation (auto-reverts after 60s).
     pub pending_nft_revert: Option<PendingNftRevert>,
     pub recent_flows: VecDeque<FlowAssessment>,
@@ -292,6 +296,8 @@ impl RuntimeState {
             engine,
             config_store,
             tls,
+            display_shutdown: None,
+            display_listen_override: None,
             pending_nft_revert: None,
             recent_flows: VecDeque::with_capacity(200),
             throughput_history: VecDeque::with_capacity(60),

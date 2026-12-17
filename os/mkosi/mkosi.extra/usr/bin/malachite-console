@@ -47,20 +47,68 @@ EOF
     echo ""
 }
 
+require_admin_auth() {
+    local auth_file="/var/lib/malachite/admin.auth"
+    if [[ ! -f "$auth_file" ]]; then
+        echo -e "  ${YELLOW}Access denied: ${auth_file} not found (malachited not initialized).${RESET}"
+        sleep 2
+        return 1
+    fi
+
+    local pw=""
+    if ! read -rsp "  Admin password: " pw; then
+        echo ""
+        return 1
+    fi
+    echo ""
+    if [[ -z "$pw" ]]; then
+        echo -e "  ${YELLOW}Authentication failed.${RESET}"
+        sleep 1
+        return 1
+    fi
+
+    if python3 - "$auth_file" "$pw" <<'PY' 2>/dev/null
+import hashlib, hmac, json, sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        state = json.load(f)
+    salt = state["salt"]
+    stored_hash = state["password_hash"]
+    if not isinstance(salt, str) or not isinstance(stored_hash, str):
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+
+buf = f"{salt}:{sys.argv[2]}".encode("utf-8")
+for _ in range(20000):
+    buf = hashlib.sha256(buf).digest()
+computed = buf.hex()
+sys.exit(0 if hmac.compare_digest(computed, stored_hash) else 1)
+PY
+    then
+        return 0
+    fi
+
+    echo -e "  ${YELLOW}Authentication failed.${RESET}"
+    sleep 2
+    return 1
+}
+
 while true; do
     print_banner
     echo "   1) Show detailed NIC drivers & PCIe slots"
     echo "   2) Show malachited service status & logs"
-    echo "   3) Install Malachite OS to internal disk / NVMe"
-    echo "   4) Configure WAN ISP connection & NIC roles (DHCP / VLAN / Port mapping)"
-    echo "   5) Manage SSH authorized keys & show host fingerprint"
+    echo "   3) Install Malachite OS to internal disk / NVMe [admin]"
+    echo "   4) Configure WAN ISP connection & NIC roles (DHCP / VLAN / Port mapping) [admin]"
+    echo "   5) Manage SSH authorized keys & show host fingerprint [admin]"
     echo "   6) A/B system slot status (malachite-ota status)"
-    echo "   7) Download / update Suricata 7 IDS rules (malachite-suricata-update)"
-    echo "   8) Optional On-Box Local AI setup (malachite-ai-pull)"
+    echo "   7) Download / update Suricata 7 IDS rules (malachite-suricata-update) [admin]"
+    echo "   8) Optional On-Box Local AI setup (malachite-ai-pull) [admin]"
     echo "   9) View active nftables ruleset"
-    echo "  10) Drop to root bash shell"
-    echo "  11) Reboot appliance"
-    echo "  12) Poweroff appliance"
+    echo "  10) Drop to root bash shell [admin]"
+    echo "  11) Reboot appliance [admin]"
+    echo "  12) Poweroff appliance [admin]"
     echo ""
     read -rp "  malachite> " choice || exit 0
     case "$choice" in
@@ -73,14 +121,17 @@ while true; do
             read -rp "Press Enter..." _
             ;;
         3)
+            require_admin_auth || continue
             /usr/sbin/malachite-install-nvme || true
             read -rp "Press Enter..." _
             ;;
         4)
+            require_admin_auth || continue
             /usr/sbin/malachite-wan-setup || true
             read -rp "Press Enter..." _
             ;;
         5)
+            require_admin_auth || continue
             /usr/sbin/malachite-ssh-keys || true
             read -rp "Press Enter..." _
             ;;
@@ -89,10 +140,12 @@ while true; do
             read -rp "Press Enter..." _
             ;;
         7)
+            require_admin_auth || continue
             /usr/sbin/malachite-suricata-update || true
             read -rp "Press Enter..." _
             ;;
         8)
+            require_admin_auth || continue
             /usr/sbin/malachite-ai-pull || true
             read -rp "Press Enter..." _
             ;;
@@ -101,12 +154,15 @@ while true; do
             read -rp "Press Enter..." _
             ;;
         10)
+            require_admin_auth || continue
             /bin/bash
             ;;
         11)
+            require_admin_auth || continue
             systemctl reboot
             ;;
         12)
+            require_admin_auth || continue
             systemctl poweroff
             ;;
     esac

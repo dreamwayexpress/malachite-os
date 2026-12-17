@@ -6,7 +6,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    routing::get,
+    Json, Router,
+};
 use chrono::Utc;
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -87,11 +92,36 @@ struct DisplayTelemetryPayload {
     ai_model: String,
 }
 
-pub fn spawn_display_server(addr: SocketAddr, state: Arc<RwLock<RuntimeState>>) {
+pub fn default_display_bind_addr() -> SocketAddr {
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", "br-lan"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for word in txt.split_whitespace() {
+                if let Some(ip_str) = word.split('/').next() {
+                    if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                        if !ip.is_unspecified() {
+                            return SocketAddr::from((ip, 8088));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8088))
+}
+
+pub fn spawn_display_server(
+    addr: SocketAddr,
+    state: Arc<RwLock<RuntimeState>>,
+) -> tokio::sync::oneshot::Sender<()> {
     let ctx = DisplayCtx {
         state,
         tracker: Arc::new(Mutex::new(DisplayRateTracker::default())),
     };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
         let app = Router::new()
@@ -105,7 +135,12 @@ pub fn spawn_display_server(addr: SocketAddr, state: Arc<RwLock<RuntimeState>>) 
                     "LAN display telemetry endpoint listening on http://{}/api/display",
                     addr
                 );
-                if let Err(err) = axum::serve(listener, app).await {
+                if let Err(err) = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await
+                {
                     warn!("Display telemetry server error: {}", err);
                 }
             }
@@ -114,9 +149,41 @@ pub fn spawn_display_server(addr: SocketAddr, state: Arc<RwLock<RuntimeState>>) 
             }
         }
     });
+
+    tx
 }
 
-async fn display_handler(State(ctx): State<DisplayCtx>) -> Json<DisplayTelemetryPayload> {
+async fn display_handler(
+    State(ctx): State<DisplayCtx>,
+    headers: HeaderMap,
+) -> Result<Json<DisplayTelemetryPayload>, StatusCode> {
+    {
+        let guard = ctx.state.read().await;
+        if !guard.config_store.current().modules.display_telemetry_enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if guard.auth.enforce_auth {
+            let token = headers
+                .get("x-display-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
+                });
+            match token {
+                Some(tok) if guard.auth.authenticate_bearer(&tok).is_some() => {}
+                _ => return Err(StatusCode::UNAUTHORIZED),
+            }
+        }
+    }
     let (
         hostname,
         blocklist_count,
@@ -219,7 +286,7 @@ async fn display_handler(State(ctx): State<DisplayCtx>) -> Json<DisplayTelemetry
         warn_cnt += 1;
     }
 
-    Json(DisplayTelemetryPayload {
+    Ok(Json(DisplayTelemetryPayload {
         v: 1,
         ok: true,
         ts: Utc::now().to_rfc3339(),
@@ -270,7 +337,7 @@ async fn display_handler(State(ctx): State<DisplayCtx>) -> Json<DisplayTelemetry
         xdp_rx_packets,
         cpu_temp_c,
         ai_model,
-    })
+    }))
 }
 
 fn read_hardware_model() -> String {
