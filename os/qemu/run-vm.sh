@@ -7,7 +7,12 @@ set -euo pipefail
 # - NIC 2 (eth2 / enp0s5): OPT/DMZ/IoT VLAN trunk
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE="${1:-${SCRIPT_DIR}/../mkosi/mkosi.output/malachite-router-x86_64.raw}"
+DEFAULT_IMG="${SCRIPT_DIR}/../../dist/malachite-os-0.1.0-alpha-x86_64.raw"
+if [[ ! -f "${DEFAULT_IMG}" ]]; then
+    LATEST_IMG="$(ls -1t "${SCRIPT_DIR}/../../dist"/malachite-os-*-x86_64.raw 2>/dev/null | head -n1 || true)"
+    [[ -n "${LATEST_IMG}" ]] && DEFAULT_IMG="${LATEST_IMG}"
+fi
+IMAGE="${1:-${DEFAULT_IMG}}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}"
 
 if [[ ! -f "${IMAGE}" ]]; then
@@ -29,7 +34,7 @@ if [[ -f "${OVMF_CODE}" ]]; then
 fi
 
 echo "Booting MalachiteRouter x86_64 appliance VM..."
-echo "  Web UI: http://127.0.0.1:8443"
+echo "  Web UI: https://127.0.0.1:8443"
 echo "  SSH:    ssh -p 2222 root@127.0.0.1"
 echo "  Console: Ctrl-A then X to exit"
 

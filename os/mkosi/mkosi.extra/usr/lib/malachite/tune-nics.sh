@@ -13,11 +13,18 @@ set -euo pipefail
 # Operators can override roles anytime via `malachite-wan-setup` or `/var/lib/malachite/nic-roles.env`.
 
 ROLES_ENV="/var/lib/malachite/nic-roles.env"
+SILICOM_UNBYPASS="${SILICOM_UNBYPASS:-0}"
+if [[ -f "${ROLES_ENV}" ]]; then
+    # shellcheck disable=SC1090
+    source "${ROLES_ENV}"
+fi
 
-# Optional Silicom hardware bypass unlock (silent no-op on standard NICs)
-if [[ -x /usr/sbin/malachite-silicom-unbypass ]]; then
-    /usr/sbin/malachite-silicom-unbypass 2>/dev/null || true
-    udevadm settle --timeout=5 2>/dev/null || sleep 1
+# Opt-in Silicom hardware bypass unlock (never disable fail-open bypass unless explicitly requested)
+if [[ "${SILICOM_UNBYPASS}" == "1" || -f /var/lib/malachite/enable-silicom-unbypass ]]; then
+    if [[ -x /usr/sbin/malachite-silicom-unbypass ]]; then
+        /usr/sbin/malachite-silicom-unbypass 2>/dev/null || true
+        udevadm settle --timeout=5 2>/dev/null || sleep 1
+    fi
 fi
 
 # Cool-running default for silent appliances when intel_pstate EPP is writable

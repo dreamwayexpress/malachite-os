@@ -3,12 +3,67 @@
 set -euo pipefail
 
 # Malachite OS A/B dm-verity OTA & Slot Manager
-# Supports atomic upgrades onto the inactive root/verity slot with systemd-boot
-# +3 boot counting and automatic rollback via systemd-bless-boot.
+# Supports cryptographically signed upgrades onto the inactive root/verity slot with
+# systemd-boot +3 boot counting and automatic rollback via systemd-bless-boot.
+
+OTA_PUBKEY="${OTA_PUBKEY:-/etc/malachite/ota-signing-pub.pem}"
+SIG_FILE=""
+EXPECTED_ROOTHASH=""
+ROOTHASH_FILE=""
+ALLOW_UNSIGNED=0
+FORCE_UNSIGNED=0
 
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
         echo "Error: must run as root." >&2
+        exit 1
+    fi
+}
+
+verify_signature_and_roothash_policy() {
+    local artifact="$1"
+    local candidate_sig="${SIG_FILE:-${artifact}.sig}"
+
+    if [[ -f "${OTA_PUBKEY}" ]]; then
+        if [[ -f "${candidate_sig}" ]]; then
+            echo "==> Verifying OTA detached SHA-256 signature (${candidate_sig})..."
+            if ! openssl dgst -sha256 -verify "${OTA_PUBKEY}" -signature "${candidate_sig}" "${artifact}" >/dev/null 2>&1; then
+                echo "Error: cryptographic signature verification failed for ${artifact}." >&2
+                exit 1
+            fi
+            echo "    -> Signature verified against ${OTA_PUBKEY}."
+        elif [[ "${FORCE_UNSIGNED}" -eq 1 ]]; then
+            echo "WARNING: --force-unsigned specified; bypassing missing signature while ${OTA_PUBKEY} is present." >&2
+        else
+            echo "Error: detached signature '${candidate_sig}' missing and ${OTA_PUBKEY} is configured." >&2
+            echo "       Refusing unsigned OTA install (pass --force-unsigned only for offline recovery)." >&2
+            exit 1
+        fi
+    else
+        if [[ "${ALLOW_UNSIGNED}" -eq 1 || "${FORCE_UNSIGNED}" -eq 1 ]]; then
+            echo "WARNING: proceeding with unsigned OTA install (no ${OTA_PUBKEY} configured)." >&2
+        else
+            echo "Error: ${OTA_PUBKEY} not present; unsigned OTA installs are refused by default." >&2
+            echo "       Provide a signing public key or explicitly pass --allow-unsigned." >&2
+            exit 1
+        fi
+    fi
+
+    # Resolve expected roothash from flag or signed manifest if available
+    local rh_manifest="${ROOTHASH_FILE:-${artifact}.roothash}"
+    if [[ -z "${EXPECTED_ROOTHASH}" && -f "${rh_manifest}" ]]; then
+        if [[ -f "${OTA_PUBKEY}" && "${FORCE_UNSIGNED}" -ne 1 ]]; then
+            local rh_sig="${rh_manifest}.sig"
+            if [[ ! -f "${rh_sig}" ]] || ! openssl dgst -sha256 -verify "${OTA_PUBKEY}" -signature "${rh_sig}" "${rh_manifest}" >/dev/null 2>&1; then
+                echo "Error: roothash manifest '${rh_manifest}' failed signature verification." >&2
+                exit 1
+            fi
+        fi
+        EXPECTED_ROOTHASH="$(awk '{print $1; exit}' "${rh_manifest}")"
+    fi
+
+    if [[ -n "${EXPECTED_ROOTHASH}" && ! "${EXPECTED_ROOTHASH}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "Error: invalid --expected-roothash format (must be 64 hex chars)." >&2
         exit 1
     fi
 }
@@ -53,6 +108,7 @@ cmd_status() {
     echo "Slot A Part:    ${root_a:-missing} (verity: ${ver_a:-missing})"
     echo "Slot B Part:    ${root_b:-missing} (verity: ${ver_b:-missing})"
     echo "Boot Health:    ${bless}"
+    echo "OTA Signing:    $([[ -f "${OTA_PUBKEY}" ]] && echo "enforced (${OTA_PUBKEY})" || echo "unconfigured")"
     if [[ -d /efi/loader/entries ]]; then
         echo ""
         echo "systemd-boot entries:"
@@ -105,6 +161,10 @@ install_slot_files() {
         echo "Error: dm-verity Merkle verification failed for ${target_root_part}." >&2
         exit 1
     fi
+    if [[ -n "${EXPECTED_ROOTHASH}" && "${roothash,,}" != "${EXPECTED_ROOTHASH,,}" ]]; then
+        echo "Error: computed dm-verity roothash (${roothash}) does not match expected signed roothash (${EXPECTED_ROOTHASH})." >&2
+        exit 1
+    fi
     echo "    -> Verified roothash: ${roothash}"
 
     local slot_boot_dir="${esp_dir}/malachite-slot-${TARGET_SLOT}"
@@ -127,17 +187,58 @@ EOF
     fi
     sync
     echo "==> Slot ${TARGET_SLOT^^} staged with 3-boot automatic rollback counter (${entry_name})."
-    echo "    Reboot to activate; malachite-healthcheck.service will bless the slot after /api/health passes."
+    echo "    Reboot to activate; malachite-healthcheck.service will bless the slot after HTTPS/nftables/LAN checks pass."
 }
 
 cmd_install() {
     require_root
-    if [[ $# -eq 1 ]]; then
-        local raw_img="$1"
+    local positional=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --sig)
+                SIG_FILE="${2:-}"
+                shift 2
+                ;;
+            --expected-roothash)
+                EXPECTED_ROOTHASH="${2:-}"
+                shift 2
+                ;;
+            --roothash-file)
+                ROOTHASH_FILE="${2:-}"
+                shift 2
+                ;;
+            --allow-unsigned)
+                ALLOW_UNSIGNED=1
+                shift
+                ;;
+            --force-unsigned)
+                FORCE_UNSIGNED=1
+                ALLOW_UNSIGNED=1
+                shift
+                ;;
+            --)
+                shift
+                positional+=("$@")
+                break
+                ;;
+            -*)
+                echo "Error: unknown option '$1'" >&2
+                exit 1
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ${#positional[@]} -eq 1 ]]; then
+        local raw_img="${positional[0]}"
         if [[ ! -f "${raw_img}" ]]; then
             echo "Error: image not found: ${raw_img}" >&2
             exit 1
         fi
+        verify_signature_and_roothash_policy "${raw_img}"
         local loopdev tmp_esp tmp_root
         tmp_esp="$(mktemp -d)"
         tmp_root="$(mktemp -d)"
@@ -159,11 +260,12 @@ cmd_install() {
             exit 1
         fi
         install_slot_files "${src_root}" "${vml}" "${initrd}"
-    elif [[ $# -eq 3 ]]; then
-        install_slot_files "$1" "$2" "$3"
+    elif [[ ${#positional[@]} -eq 3 ]]; then
+        verify_signature_and_roothash_policy "${positional[0]}"
+        install_slot_files "${positional[0]}" "${positional[1]}" "${positional[2]}"
     else
-        echo "Usage: malachite-ota install <malachite-os.raw>" >&2
-        echo "   or: malachite-ota install <rootfs.squashfs> <vmlinuz> <initrd.img>" >&2
+        echo "Usage: malachite-ota install [--sig <file.sig>] [--expected-roothash <hex>] [--allow-unsigned] <malachite-os.raw>" >&2
+        echo "   or: malachite-ota install [options] <rootfs.squashfs> <vmlinuz> <initrd.img>" >&2
         exit 1
     fi
 }

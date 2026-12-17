@@ -14,20 +14,20 @@ flowchart TB
     end
 
     subgraph Kernel["Linux Kernel Dataplane"]
-        XDP["Aya eBPF XDP Program\n(LPM Blocklist, Quarantine, Rate-Limit)"]
-        NFT["nftables + Kernel Flowtable Fast-Path\n(NAT, Stateful Firewall, Zone Policy)"]
-        WG["Kernel WireGuard + FRR (BGP/OSPF)"]
-        TC["Aya eBPF TC Telemetry Hook\n(5-Tuple, Flags, Cadence, Entropy)"]
-        RingBuf["eBPF RingBuf / AF_PACKET"]
+        XDP["C/libbpf XDP Ingress Filter (ebpf/malachite_xdp.bpf.c)\n(blocked_ipv4 src/dst, 802.1Q/QinQ unwrap)"]
+        NFT["nftables + Kernel Flowtable + inet malachite_defense\n(NAT, Zone Policy, Quarantine/Throttle, br_netfilter)"]
+        WG["Kernel WireGuard (wg syncconf)\n(FRR BGP/OSPF — planned roadmap)"]
+        TC["AF_PACKET Live Wire Capture\n(--capture-iface / --auto-capture)"]
+        Aya["Experimental Aya Crate (crates/malachite-ebpf)\n(excluded from default workspace)"]
     end
 
     subgraph Daemon["malachited (Rust Control Plane & Security Engine)"]
         DPI["Live DPI Engine (malachite-dpi)\nTLS JA4/SNI, DNS/DGA, QUIC, HTTP, SSH, Suricata EVE"]
         ML["Tier-1 Adaptive ML (malachite-ml)\nPer-Device Baselines, Beaconing, Fan-out, Feedback"]
         Defense["Automated Defense Orchestrator\nObserve -> Throttle -> Quarantine -> XDP Drop (TTL)"]
-        Config["Transactional Config Engine (malachite-config)\nSnapshots, Diffs, nftables Compiler, Commit-Confirm"]
+        Config["Transactional Config Engine (malachite-config)\nSnapshots, Diffs, Scoped nftables, Commit-Confirm"]
         AI["Tier-2 AI Copilot (malachite-ai)\nPluggable LLM (Ollama/llama.cpp/Cloud) + Scoped Tools"]
-        API["HTTPS REST + WebSocket API (Axum)\nArgon2 / JWT / WebAuthn Auth"]
+        API["HTTPS REST + WebSocket API (Axum)\nHMAC-SHA256 Sessions / Scoped API Keys / 20k SHA-256"]
     end
 
     subgraph UI["Modern Secure Web UI (React + TypeScript + Tailwind)"]
@@ -42,8 +42,7 @@ flowchart TB
     XDP -->|"XDP_PASS"| NFT
     NFT --> WG
     NFT --> TC
-    TC --> RingBuf
-    RingBuf --> DPI
+    TC --> DPI
     DPI --> ML
     ML --> Defense
     Defense -->|"Atomic BPF Map Update"| XDP
@@ -72,27 +71,29 @@ MalachiteRouter boots from a **read-only, cryptographically verified SquashFS/er
 
 ### Upgrade & Rollback Safety
 1. New OS images stream into the inactive slot (`root-b`).
-2. `systemd-boot` sets `boot-tries=3` on the new UKI entry.
-3. On boot, `malachite-healthcheck.service` verifies `malachited` startup, `nftables` load, and LAN/WAN link state.
-4. If the health check fails 3 times, the bootloader automatically falls back to `root-a`.
+2. `malachite-ota` verifies OpenSSL SHA-256 detached signatures (and optional signed roothash manifests) before staging Slot B.
+3. `systemd-boot` sets `boot-tries=3` on the new UKI entry.
+4. On boot, `malachite-healthcheck.service` (`/usr/lib/malachite/healthcheck.sh`) verifies HTTPS 200 on `:8443/api/health`, `nft list table inet malachite`, and `br-lan` link presence.
+5. If the health check fails 3 times, the bootloader automatically falls back to `root-a`.
 
 ---
 
-## 3. Dataplane & Live DPI (`malachite-ebpf` + `malachite-dpi`)
+## 3. Dataplane & Live DPI (`ebpf/` + `malachite-dpi`)
 
 ### Kernel Fast-Path
-- **XDP Ingress (`malachite_xdp_ingress`)**: Runs before `sk_buff` allocation.
-  - Checks `XDP_BLOCKLIST` (`LpmTrie<u32, BlockEntry>`) for instant CIDR/IP drops with nanosecond lookup.
-  - Checks `XDP_QUARANTINE` (`HashMap<u32, QuarantineEntry>`) to block lateral RFC1918 LAN-to-LAN movement for compromised devices while still allowing controlled gateway/DNS/telemetry logging.
-  - Checks `XDP_RATELIMIT` (`HashMap<u32, TokenBucket>`) for automated throttling/tarpitting of anomalous sources.
-  - Emits compact `FlowEvent` records to `FLOW_EVENTS` (`RingBuf`) without copying full payloads for benign flows.
-- **nftables Flowtable Offload**: Established benign TCP/UDP flows are promoted into Linux kernel `flowtable` bypass so 2.5GbE–10GbE throughput runs near line-rate on an Intel N100/N305.
+- **C/libbpf XDP Ingress (`ebpf/malachite_xdp.bpf.c` + `malachite-xdp-ctl`)**: Runs before `sk_buff` allocation.
+  - Checks `blocked_ipv4` (`BPF_MAP_TYPE_HASH`, both source and destination IPv4s) with monotonic TTL expiration and unwraps up to two 802.1Q / QinQ VLAN tags.
+- **nftables Defense & Bridge Filtering (`inet malachite_defense` + `br_netfilter`)**:
+  - `blocked_ips`, `quarantined_ips` (blocks lateral RFC1918 LAN movement including bridged frames via `br_netfilter`), and `throttled_ips` (`limit rate over 25/second`).
+- **Experimental Aya Crate (`crates/malachite-ebpf`)**: Experimental Aya `LpmTrie` / `RingBuf` workspace-excluded crate kept separate from the production C/libbpf loader.
+- **AF_PACKET Wire Capture (`capture.rs`)**: Sniffs live wire traffic on physical/bridged NICs for L7 DPI and Tier-1 ML scoring.
+- **nftables Flowtable Offload**: Established benign TCP/UDP flows are promoted into Linux kernel `flowtable` bypass when present WAN+LAN devices exist so 2.5GbE–10GbE throughput runs near line-rate on an Intel N100/N305.
 
 ### Live Layer-7 DPI (`malachite-dpi`)
 - **Zero-dependency Rust protocol parsers** inspect initial handshake packets directly:
-  - **TLS**: Extracts ClientHello SNI, ALPN, TLS version, cipher suite count, and computes **JA4 fingerprints**.
+  - **TLS**: Extracts ClientHello SNI, ALPN, TLS version, cipher suites, signature algorithms (`0x000d`), and computes **JA4 fingerprints**.
   - **DNS**: Parses query names/types, detects tunneling payload lengths, and computes **Shannon entropy** for DGA (Domain Generation Algorithm) detection.
-  - **QUIC**: Extracts Initial packet version and TLS-over-QUIC ClientHello SNI.
+  - **QUIC**: Identifies Initial packet version (`QUIC v1` / `QUIC v2`); does not decrypt QUIC TLS ClientHello.
   - **HTTP/1.1 & SSH**: Extracts Host/User-Agent headers and SSH client banners.
   - **WireGuard**: Identifies handshake initiation/response packets.
 - **Suricata EVE JSON Ingestor**: Optional live Unix-socket / tail reader merges Suricata IDS/IPS signature alerts directly into the unified flow & threat pipeline.
@@ -134,4 +135,5 @@ Runs 100% locally in-process inside `malachited` with millisecond latency and <1
 Inspired by VyOS/JunOS but built for modern Web UI & API automation:
 1. Configuration is a single strongly-typed document (`RouterConfig`) stored with immutable revision history.
 2. Changes are staged as **Candidate Configs**, validated semantically (no overlapping subnets, valid CIDR, protected management access), and rendered into an atomic `nftables` ruleset (`nft -c -f` dry-run check).
-3. Commits support **`commit-confirm` (default 60s)**: if the client does not confirm reachability before the timer expires, `malachited` automatically rolls back to the previous revision and reloads `nftables` + eBPF maps.
+3. Commits support **`commit-confirm` (default 60s)**: pending state is persisted in SQLite (`pending_confirm`); if the client does not confirm reachability before the timer expires (or after an unclean restart), `malachited` automatically rolls back `RouterConfig` + `nftables` + `SQM` + `WireGuard` to the previous revision. Scoped table replacement preserves `inet malachite_defense` and `inet malachite_qos` across commits and rollbacks.
+4. *(Roadmap note: Argon2id / WebAuthn authentication and FRR dynamic BGP/OSPF control are planned for future releases; shipped v0.1.0-alpha uses HMAC-SHA256 sessions, 20,000-round SHA-256 password hashing, scoped API tokens, and kernel `wg syncconf`.)*

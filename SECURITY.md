@@ -3,7 +3,7 @@
 **Malachite OS** — the AI-native, x86_64 Linux next-generation firewall & router distribution
 Repository: <https://github.com/dreamwayexpress/malachite-os> · Website: <https://malachiteos.com>
 
-Malachite OS sits inline on untrusted networks: an Aya eBPF/XDP ingress program and `nftables` flowtable fast-path handle packets, `malachited` performs live Layer-7 DPI and adaptive ML scoring, and an Axum HTTPS API + React Web UI on `:8443` provide authenticated control. Because the trust boundary spans **WAN-facing packet parsing, kernel dataplane maps, an authenticated REST/WebSocket API, and an immutable A/B appliance OS**, security reports are welcome from anyone.
+Malachite OS sits inline on untrusted networks: a C/libbpf XDP ingress filter (`ebpf/malachite_xdp.bpf.c`), `inet malachite_defense` (`nftables` + `br_netfilter`), and an `nftables` flowtable fast-path handle packets, `malachited` performs live Layer-7 DPI and adaptive ML scoring, and an Axum HTTPS API + React Web UI on `:8443` provide authenticated control. Because the trust boundary spans **WAN-facing packet parsing, kernel dataplane maps, an authenticated REST/WebSocket API, and an immutable A/B appliance OS**, security reports are welcome from anyone.
 
 Please read this policy before reporting.
 
@@ -108,13 +108,13 @@ Use the following anchors when you propose a severity; they are derived from wha
 | `auth.rs` — session token forgery, `jti` revocation bypass, scope escalation | Full admin API takeover (`AuthScope::Admin` is granted to every valid session) | High / Critical |
 | `auth.rs` — `enforce_auth` disabled or bearer check skipped on a route | Unauthenticated API access | High |
 | `auth.rs` — rate limiter (`check_rate_limit`, `record_login_failure`) | Online password guessing; 5 failures per 300 s window per key | Medium |
-| `auth.rs` — `stretch_password` (20,000 SHA-256 rounds over `salt:password`) | Offline cracking of a leaked `admin.auth` | Low / Informational |
+| `auth.rs` — `stretch_password` (20,000 SHA-256 rounds over `salt:password`); `must_change_password` gate | Offline cracking of a leaked `admin.auth`; bypass of forced first-boot password change | Low / Medium |
 | `tls.rs` — acceptor swap, PEM size limits, key file mode | Private key exposure or handshake downgrade | Medium / High |
 | `malachite_xdp.bpf.c` — bounds-check or map-lookup error | Traffic that should be dropped is forwarded (fail-open) | Medium |
 | `malachite-dpi` / `malachite-ml` — parser panic or baseline poisoning | Detection evasion, daemon crash | Medium |
 | `malachite-config` — candidate config that bypasses validation or `commit-confirm` rollback | Lockout or persistent bad ruleset | High |
 | `malachite-ai` — prompt injection / tool invocation beyond the typed tool set or guardrail bypass | Unauthorized config change, management lockout, or RFC1918 redaction leak | High |
-| `display-telemetry` (port `8088`) | LAN-readable status data by design | Informational (see §5) |
+| `display-telemetry` (port `8088`, binds `br-lan`/`127.0.0.1`) | LAN status telemetry; requires bearer/`X-Display-Token` when `enforce_auth` is enabled; `404` + listener shutdown when disabled | Low / Medium (if auth bypassed or bound externally) |
 | `os/mkosi` image build, A/B slot selection, `dm-verity` | Persistent compromise or failed rollback | High |
 
 Fail-open behavior in the dataplane is weighted higher than fail-closed behavior: a parser that drops legitimate traffic is an availability bug, while a parser that forwards a blocked source is a security bug.
@@ -198,7 +198,7 @@ Process notes:
 
 - Local `--dev-sim` development simulation mode and non-persistent in-memory defaults.
 - Findings that require the attacker to already hold `AuthScope::Admin` or a valid session token, unless they demonstrate privilege escalation beyond that scope.
-- The `display-telemetry` module's lack of authentication on port `8088` (`/api/display`, `/api/screen`). This is documented as an optional unauthenticated LAN JSON endpoint and is disabled by default; report it as informational, or as a bug only if it exposes data beyond status telemetry or binds beyond the intended interface.
+- The `display-telemetry` module's port `8088` (`/api/display`, `/api/screen`) when accessed over a trusted LAN with valid bearer/`X-Display-Token` authentication while enabled (it binds `br-lan` or `127.0.0.1` by default, shuts down / returns `404` when disabled, and enforces auth when `enforce_auth` is enabled). Report it if it exposes data beyond status telemetry, bypasses authentication, or binds WAN interfaces by default.
 - The `local-llm` module's port `8081` and its `>= 8 GiB RAM` / AVX2 recommendations.
 - The default `wireless-ap` proxy targets (`stats_url`, `ctl_url`, `mgmt_url`) and the trust placed in an operator-supplied bearer token for an external OpenWrt access point.
 - Self-signed certificate warnings caused by the default SAN set. Pinning expectations for production CAs are the operator's responsibility.
@@ -219,10 +219,10 @@ This section documents the security properties the code actually provides, so th
 - **Single admin principal.** There is one admin password per appliance. Sessions authenticate as `admin`; there is no per-user account system in `auth.rs`.
 - **Password storage.** `stretch_password` performs 20,000 iterations of SHA-256 over `salt:password` with a 16-byte random salt. This is a deliberately dependency-light KDF, not Argon2/scrypt. Treat `admin.auth` as sensitive and size your threat model accordingly.
 - **Session tokens.** `mlc_sess_<hex(username:exp:jti)>.<hmac-sha256>`. Verification checks the signature in constant time, then expiry, then the revoked-`jti` set. Tokens are bearer credentials valid for 12 hours and always carry `AuthScope::Admin`.
-- **Revocation.** `revoke_session_token` records the `jti` with its expiry; entries are pruned once expired and are persisted, so revocations survive a restart. Password change rotates `session.key`, which invalidates *all* prior sessions in one step — this is the fast path for "assume compromised."
+- **Revocation.** `revoke_session_token` records the `jti` with its expiry; entries are pruned once expired and are persisted, so revocations survive a restart. Password change rotates `session.key` and clears all issued API tokens (`tokens.clear()`), invalidating all prior sessions and API keys in one step.
 - **API tokens.** `mlc_api_` + 48 hex characters (24 random bytes), stored only as SHA-256 hashes. Scopes are ordered and monotonic: `Admin` allows `Read`/`Write`/`Admin`, `Write` allows `Read`/`Write`, `Read` allows only `Read`. An unrecognized scope string yields no identity at all.
 - **Brute-force damping.** `check_rate_limit` permits 5 failures per 300-second window per key and returns a `Retry-After`-style delay. The limiter is in-process and in-memory; it is not distributed and is not a substitute for a fronting proxy.
-- **Bootstrap.** With a `state_dir`, credentials are provisioned in priority order (`MALACHITE_ADMIN_PASSWORD` env var → `bootstrap-password.seed` → generated 20-hex password). Both the seed and `initial-admin-password.txt` are removed once a password is set, and `must_change_password` is raised for the seed and generated paths. **Without** a `state_dir` (the `--dev-sim` / unit-test constructor), the password defaults to `malachite` and the signing secret is ephemeral — never expose a `--dev-sim` instance on a reachable network.
+- **Bootstrap & forced rotation.** With a `state_dir`, credentials are provisioned in priority order (`MALACHITE_ADMIN_PASSWORD` env var → `bootstrap-password.seed` → generated 20-hex password). Both the seed and `initial-admin-password.txt` are removed once a password is set, and `must_change_password` is raised for the seed and generated paths — blocking all authenticated API routes except `/api/auth/password` with `403 Forbidden` until rotated. **Without** a `state_dir` (the `--dev-sim` / unit-test constructor), the password defaults to `malachite` and the signing secret is ephemeral — never expose a `--dev-sim` instance on a reachable network.
 
 ### 6.2 TLS model (`tls.rs`)
 
@@ -236,31 +236,32 @@ This section documents the security properties the code actually provides, so th
 
 ### 6.3 Dataplane and defense model
 
-- The XDP program is **fail-open by construction**: any bounds-check failure returns `XDP_PASS`. It only drops on an explicit `blocked_ipv4` hit whose `expires_ns` is `0` or in the future.
+- The XDP program is **fail-open by construction**: any bounds-check failure returns `XDP_PASS`. It checks `blocked_ipv4` **bidirectionally** against both source and destination IPv4s and drops hits whose `expires_ns` is `0` or in the future.
+- Kernel-side enforcement uses `inet malachite_defense` nftables sets (`blocked_ips`, `quarantined_ips` with `br_netfilter` bridge filtering, and `throttled_ips`) alongside XDP so manual quarantine, automated throttling, and release synchronization stay consistent in the kernel.
 - Enforcement is graduated and operator-selectable via the autonomy policy (`observe_only`, `assisted`, `autonomous`). In `ObserveOnly` / `observe_only` (the safe public default), the orchestrator logs, badges, and correlates incidents but does not write throttle, quarantine, or drop entries — so "traffic was not blocked" is expected behavior in that mode, not a vulnerability.
-- A protected management/admin allowlist is maintained so the router does not lock out the administrator during automated enforcement.
+- A protected management/admin allowlist is maintained so the router does not lock out the administrator during automated enforcement, and bootstrap `nftables.conf` / `sshd` restrict SSH (`22`) and the UI (`8443`) to `br-lan` and `mgmt0` only.
 - All automated drops carry a TTL and auto-expire; recovery does not depend on operator action.
-- Configuration changes are transactional: candidate configs are validated, dry-run through `nft -c -f`, and subject to `commit-confirm` (default 60 s) with automatic rollback of `nftables` and eBPF maps if confirmation does not arrive.
+- Configuration changes are transactional: candidate configs are validated, dry-run through `nft -c -f` using scoped table replacement (preserving `inet malachite_defense` and `inet malachite_qos`), and subject to `commit-confirm` (default 60 s, persisted in SQLite `pending_confirm`) with automatic rollback of `RouterConfig`, `nftables`, `SQM`, and `WireGuard` on timeout or unclean restart.
 
 ### 6.4 Image and state model (`os/mkosi/`)
 
 - The root filesystem is read-only SquashFS with `dm-verity` in A/B slots; the only writable persistent area is `/var/lib/malachite`, which holds the config DB, ML baselines, DPI telemetry, TLS material, and drop-in module manifests.
 - Optional LUKS2 and TPM2 support applies to `malachite-state`. An unencrypted deployment should be assumed to leak `session.key`, `admin.auth`, and `tls/key.pem` on physical disk capture.
-- Upgrades stream to the inactive slot with `boot-tries=3`; three consecutive `malachite-healthcheck.service` failures fall back to the previous slot.
+- Upgrades stream to the inactive slot with `boot-tries=3`; `malachite-ota` enforces OpenSSL SHA-256 detached signature (and optional signed roothash manifest) verification before staging (`--allow-unsigned` required only when no signing key is configured). On boot, `malachite-healthcheck.service` (`/usr/lib/malachite/healthcheck.sh`) verifies HTTPS `200` on `:8443/api/health`, `nft list table inet malachite`, and `br-lan` link presence; three consecutive failures fall back to the previous slot. Privileged `tty1` `malachite-console` operations require verifying the admin password against `/var/lib/malachite/admin.auth`.
 
 ### 6.5 Operator hardening checklist
 
-- **Keep `:8443` off untrusted WAN interfaces.** Restrict management UI/API access to trusted LAN/VLAN or WireGuard interfaces.
-- **Rotate initial credentials and install trusted TLS certs.** Replace the bootstrap password (`initial-admin-password.txt`) immediately and upload a CA-signed PEM certificate for production appliances.
-- **Disable unused optional modules.** Keep `display-telemetry` (unauthenticated LAN port `8088`), `wireless-ap`, and `local-llm` (`8081`) disabled unless explicitly required.
-- **Encrypt persistent state.** Enable LUKS2 + TPM2 on `malachite-state` (`/var/lib/malachite`) for physical deployments.
+- **Keep `:8443` off untrusted WAN interfaces.** Bootstrap `nftables.conf` and `sshd` bind/allow management only on `br-lan` and `mgmt0`; preserve those interface rules in custom firewall edits.
+- **Rotate initial credentials and install trusted TLS certs.** Replace the bootstrap password (`initial-admin-password.txt`) immediately (`must_change_password` blocks other API routes until rotated) and upload a CA-signed PEM certificate for production appliances.
+- **Disable unused optional modules.** Keep `display-telemetry` (`br-lan`/`127.0.0.1:8088`, authenticated when `enforce_auth` is enabled), `wireless-ap`, and `local-llm` (`8081`) disabled unless explicitly required.
+- **Encrypt persistent state & sign OTA updates.** Enable LUKS2 + TPM2 on `malachite-state` (`/var/lib/malachite`) and provision `/etc/malachite/ota-signing-pub.pem` for physical deployments.
 
 ### 6.6 Pre-release status
 
 Malachite OS is **pre-release alpha**. The following are expected and are not treated as vulnerabilities:
 
 - API surface, module IDs, and manifest schemas may change between builds.
-- `docs/ARCHITECTURE.md` describes the target design (including Argon2/JWT/WebAuthn for the API layer); the shipped implementation in `auth.rs` is HMAC-SHA256 sessions plus iterated-SHA-256 password hashing. Report against the code, not the blueprint.
+- `docs/ARCHITECTURE.md` and this policy reflect the shipped `v0.1.0-alpha` control plane (`auth.rs` HMAC-SHA256 sessions + 20k-round SHA-256 + scoped API tokens, C/libbpf XDP + `inet malachite_defense`, kernel `wg syncconf`, DoT/DNSSEC Unbound), while noting Argon2id/WebAuthn, FRR dynamic routing, and the experimental Aya crate (`crates/malachite-ebpf`) as roadmap items. Report against the code.
 - Default credentials, default ports (`8443` control plane, `8081` local LLM, `8088` display telemetry), and default module toggles are development conveniences.
 - No stability, performance, or CVE-numbering guarantees are made for alpha images.
 

@@ -45,6 +45,7 @@ chmod 0700 "${BUILDROOT}/var/lib/malachite/ssh" "${BUILDROOT}/var/lib/malachite/
 
 chmod +x "${BUILDROOT}/usr/lib/malachite/tune-nics.sh" \
     "${BUILDROOT}/usr/lib/malachite/init-ssh.sh" \
+    "${BUILDROOT}/usr/lib/malachite/healthcheck.sh" \
     "${BUILDROOT}/usr/bin/malachite-console" \
     "${BUILDROOT}/usr/local/bin/malachite-threatfeed-sync" \
     "${BUILDROOT}/usr/sbin/malachite-install-nvme" \

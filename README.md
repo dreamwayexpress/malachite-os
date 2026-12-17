@@ -12,18 +12,18 @@
 
 ## Alpha Capabilities (v0.1.0-alpha)
 
-- **Immutable A/B Appliance OS (`os/mkosi/`)**: Minimal Debian built with `mkosi` into read-only `squashfs` + `dm-verity` A/B root partitions, automatic boot-health rollback (`malachite-ota` + `systemd-bless-boot`), and hardware-agnostic PCI multi-NIC role auto-discovery (`tune-nics.sh`) + XDP fallback (`xdpdrv -> xdpgeneric`).
-- **Line-Rate Dataplane (`crates/malachite-ebpf`, `malachited`)**: eBPF/XDP edge blocking, lateral RFC1918 quarantine, `nftables` kernel `flowtable` fast-path offload, and live 802.1Q VLAN-aware `AF_PACKET` wire capture (`--capture-iface` / `--auto-capture`).
-- **Live Deep Packet Inspection (`crates/malachite-dpi`)**: Wire-format TLS SNI + **JA4 fingerprinting**, DNS + **Shannon entropy DGA** & tunneling detection, QUIC, HTTP/1.1, SSH, WireGuard, and Suricata 7 EVE JSON ingestion.
+- **Immutable A/B Appliance OS (`os/mkosi/`)**: Minimal Debian built with `mkosi` into read-only `squashfs` + `dm-verity` A/B root partitions, signed OTA staging (`malachite-ota` + `healthcheck.sh` + `systemd-bless-boot`), password-gated `tty1` console (`malachite-console`), and hardware-agnostic PCI multi-NIC role auto-discovery (`tune-nics.sh`) + XDP fallback (`xdpdrv -> xdpgeneric`).
+- **Line-Rate Dataplane (`ebpf/malachite_xdp.bpf.c`, `malachited`)**: C/libbpf XDP edge blocking (bidirectional source/destination `blocked_ipv4`), lateral RFC1918 quarantine & throttling (`inet malachite_defense` + `br_netfilter`), scoped `nftables` + `flowtable` fast-path offload, and live 802.1Q VLAN-aware `AF_PACKET` wire capture (`--capture-iface` / `--auto-capture`). Experimental Aya crate (`crates/malachite-ebpf`) is excluded from the default workspace.
+- **Live Deep Packet Inspection (`crates/malachite-dpi`)**: Wire-format TLS SNI + **JA4 fingerprinting** (with `0x000d` signature algorithms), DNS + **Shannon entropy DGA** & tunneling detection, QUIC v1/v2 version ID, HTTP/1.1, SSH, WireGuard, and Suricata 7 EVE JSON ingestion.
 - **Tier-1 Local Adaptive ML (`crates/malachite-ml`)**: Per-device EWMA baselines, exfiltration spikes, C2 periodic beaconing CoV, lateral port scans, adaptive **Trust / Confirm** feedback, and graduated `Observe → Throttle → Quarantine → XDP Drop` defense (`ObserveOnly` safe public default).
-- **Tier-2 Pluggable AI Copilot (`crates/malachite-ai`)**: Built-in deterministic offline analyst by default, plus optional `llama.cpp` / Ollama / OpenAI-compatible / Anthropic / Gemini endpoints with model auto-discovery, RFC1918 IP redaction, English-only guard, and validated firewall diff proposals.
-- **Modular Extensions (`Settings & AI -> Modules & Add-Ons`)**: Opt-in OpenWrt Wireless AP companion, Suricata 7 IDS, optional local LLM, LAN display telemetry API, and drop-in `/var/lib/malachite/modules/` manifests (with Hive/Swarm/Quorum planned as a separate add-on).
+- **Tier-2 Pluggable AI Copilot (`crates/malachite-ai`)**: Built-in deterministic offline analyst by default, plus optional `llama.cpp` / Ollama / OpenAI-compatible / Anthropic / Gemini endpoints with model auto-discovery, RFC1918 IP redaction, English-only guard, and anti-lockout-validated firewall diff proposals.
+- **Modular Extensions (`Settings & AI -> Modules & Add-Ons`)**: Opt-in OpenWrt Wireless AP companion, Suricata 7 IDS, optional local LLM, authenticated LAN display telemetry API (`br-lan`/`127.0.0.1:8088`), and drop-in `/var/lib/malachite/modules/` manifests.
 - **Complete Network Services (`crates/malachite-config`)**:
-  - **1-Click WireGuard VPN Studio**: Pure-Rust **RFC 7748 Curve25519** keygen + phone-scannable QR codes + `.conf` export.
-  - **Anti-Bufferbloat SQM**: Linux `tc qdisc cake` compiler with Fiber/DOCSIS/PPPoE/Starlink framing & per-host fairness.
-  - **Encrypted DNS Shield + AI DGA Auto-Sinkhole**: Automatically sinkholes high-entropy DGA domains caught by Tier-1 ML.
+  - **1-Click WireGuard VPN Studio**: Pure-Rust **RFC 7748 Curve25519** keygen + phone-scannable QR codes + `.conf` export + live kernel `wg syncconf` synchronization.
+  - **Anti-Bufferbloat SQM**: Linux `tc qdisc cake` compiler with Fiber/DOCSIS/PPPoE/Starlink framing, per-host fairness, and real measured RTT/IPDV jitter telemetry.
+  - **Encrypted DNS Shield + AI DGA Auto-Sinkhole**: DoT + DNSSEC Unbound resolver (`dns-root-data`) with live Unbound `always_nxdomain` sinkholing of high-entropy DGA domains caught by Tier-1 ML.
   - **Multi-WAN Failover, 802.1Q VLANs & XDP Threat-Intel Feeds**: Compiled `systemd-networkd` units + Spamhaus/Feodo/ET XDP sync.
-  - **Transactional `commit-confirm`, Time-Travel Snapshots, SQLite WAL Persistence & HMAC-SHA256 Auth/API Keys**.
+  - **Transactional `commit-confirm`, Time-Travel Snapshots, SQLite WAL Persistence, LAN-Only Bootstrap Firewall & HMAC-SHA256 Auth/API Keys** (with enforced `must_change_password` first-boot rotation).
 - **Modern Secure Web UI (`web/`)**: Live 1Hz WebSocket telemetry, **Interactive Live Network Topology & Threat Map**, global **`Ctrl+K` Command Palette**, and native `tokio-rustls` HTTPS on `:8443`.
 
 ---
